@@ -105,9 +105,7 @@ struct CatalogView: View {
             ZStack {
                 Circle().strokeBorder(palette.marker.opacity(0.25)).frame(width: 168)
                 Circle().strokeBorder(palette.marker.opacity(0.13)).frame(width: 216)
-                Image(systemName: "server.rack")
-                    .font(.system(size: 66, weight: .light))
-                    .foregroundStyle(palette.marker)
+                RackMark(color: palette.marker).frame(width: 72, height: 72)
             }
             .frame(height: 216)
             .scaleEffect(showWelcome ? 1 : 0.96)
@@ -140,9 +138,8 @@ struct CatalogView: View {
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
             VStack(spacing: 14) {
-                Image(systemName: "server.rack")
-                    .font(.system(size: 29))
-                    .foregroundStyle(palette.marker)
+                RackMark(color: palette.marker)
+                    .padding(13)
                     .frame(width: 58, height: 58)
                     .background(palette.raised, in: RoundedRectangle(cornerRadius: 13))
                     .accessibilityHidden(true)
@@ -173,24 +170,47 @@ struct CatalogView: View {
     private var home: some View {
         GeometryReader { proxy in
             let compact = proxy.size.width < 900
-            let listWidth = compact ? 248 : min(380, max(320, proxy.size.width * 0.3))
-            HStack(spacing: 12) {
-                WorldMapView(servers: visibleServers, selection: selection) { selection = $0 }
-                    .layoutPriority(1)
-                serverList
-                    .frame(width: listWidth)
+            let inset: CGFloat = compact ? 12 : 20
+            let listWidth = compact ? 248 : min(360, max(300, proxy.size.width * 0.29))
+            VStack(alignment: .leading, spacing: compact ? 12 : 16) {
+                HStack(spacing: 11) {
+                    RackMark(color: palette.marker)
+                        .padding(7)
+                        .frame(width: 36, height: 36)
+                        .background(palette.selection, in: RoundedRectangle(cornerRadius: 8))
+                    Text("Серверы")
+                        .font(.system(size: compact ? 25 : 30, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                }
+                HStack(spacing: compact ? 10 : 14) {
+                    WorldMapView(servers: visibleServers, selection: selection) { selection = $0 }
+                        .layoutPriority(1)
+                    serverList.frame(width: listWidth)
+                }
             }
-            .padding(compact ? 12 : 16)
+            .padding(inset)
         }
-        .navigationTitle("Серверы")
+        .navigationTitle("ServerBoshqaruvi")
     }
 
     private var serverList: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Мои серверы")
-                .font(.system(size: 17, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityFocused($screenHeadingFocused)
+            HStack {
+                Text("Мои серверы")
+                    .font(.system(size: 17, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($screenHeadingFocused)
+                Spacer(minLength: 5)
+                if !visibleServers.isEmpty {
+                    Text(visibleServers.count, format: .number)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(palette.marker)
+                        .padding(.vertical, 3).padding(.horizontal, 6)
+                        .background(palette.selection, in: RoundedRectangle(cornerRadius: 4))
+                        .accessibilityLabel("Серверов в списке: " + String(visibleServers.count))
+                }
+            }
+            .padding(.horizontal, 4)
             if catalog.servers.isEmpty {
                 ContentUnavailableView {
                     Label("Каталог пуст", systemImage: "server.rack")
@@ -208,7 +228,7 @@ struct CatalogView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 8) {
+                        LazyVStack(spacing: 4) {
                             ForEach(visibleServers) { server in
                                 serverCard(server).id(server.id)
                             }
@@ -225,7 +245,7 @@ struct CatalogView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(12)
+        .padding(13)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(palette.panel, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border).allowsHitTesting(false))
@@ -235,27 +255,32 @@ struct CatalogView: View {
     private func serverCard(_ server: Server) -> some View {
         let isSelected = selection == server.id
         let address = server.port == 22 ? server.address : server.endpoint
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
             Button {
                 selection = server.id
             } label: {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "server.rack")
-                        .foregroundStyle(palette.marker)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .center, spacing: 8) {
+                    RackMark(color: isSelected ? palette.marker : palette.secondary)
+                        .padding(5)
+                        .frame(width: 28, height: 28)
+                        .background(isSelected ? palette.panel : palette.raised,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(server.name)
-                            .font(.headline)
+                            .font(.system(size: 14, weight: .semibold))
                             .lineLimit(1)
                         Text(server.location?.label ?? "Место не указано")
                             .font(.caption)
+                            .foregroundStyle(palette.secondary)
                             .lineLimit(2)
                         Text(address)
-                            .font(.caption.monospaced())
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(isSelected ? palette.marker : palette.secondary)
                             .lineLimit(1).truncationMode(.middle)
                         if isSelected, !server.notes.isEmpty {
                             Text(server.notes)
                                 .font(.caption)
+                                .foregroundStyle(palette.secondary)
                                 .lineLimit(2)
                         }
                     }
@@ -268,20 +293,35 @@ struct CatalogView: View {
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .help([server.name, address, server.notes].filter { !$0.isEmpty }.joined(separator: "\n"))
 
-            Button("Войти") {
+            Button {
                 selection = server.id
                 login = server
+            } label: {
+                Text("Войти")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(DashboardActionStyle(colors: palette, prominent: isSelected))
             .fixedSize()
             .accessibilityLabel("Войти, " + server.name)
         }
-        .padding(10)
-        .background(isSelected ? palette.selection : palette.raised, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 11)
+        .background(isSelected ? palette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .leading) {
+            if isSelected {
+                Capsule().fill(palette.marker).frame(width: 3).padding(.vertical, 7)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if !isSelected {
+                Rectangle().fill(palette.border).frame(height: 1).padding(.horizontal, 8)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(isSelected || contrast == .increased ? palette.marker : palette.border)
-                .allowsHitTesting(false)
+            if isSelected && contrast == .increased {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(palette.marker).allowsHitTesting(false)
+            }
         }
         .contextMenu { serverActions(server) }
     }
