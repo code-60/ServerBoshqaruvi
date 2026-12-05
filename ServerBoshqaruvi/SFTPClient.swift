@@ -10,6 +10,7 @@ struct RemoteFile: Identifiable, Sendable {
     let name: String
     let kind: Kind
     let size: UInt64?
+    let modifiedAt: Date?
 }
 
 struct SFTPClient: Sendable {
@@ -82,7 +83,8 @@ struct SFTPClient: Sendable {
                     let attributes = try SFTPAttributes(reading: &reply.payload)
                     guard let name = String(bytes: bytes.readableBytesView, encoding: .utf8),
                           Self.validName(name) else { continue }
-                    let entry = RemoteFile(name: name, kind: attributes.kind, size: attributes.size)
+                    let modified = attributes.modified.map { Date(timeIntervalSince1970: Double($0)) }
+                    let entry = RemoteFile(name: name, kind: attributes.kind, size: attributes.size, modifiedAt: modified)
                     if seen.insert(entry.id).inserted { files.append(entry) }
                 }
             }

@@ -2,14 +2,45 @@ import Foundation
 import Network
 import Observation
 
+struct GeographicPoint: Codable, Hashable {
+    let latitude: Double
+    let longitude: Double
+
+    var isValid: Bool { (-90...90).contains(latitude) && (-180...180).contains(longitude) }
+}
+
+struct ServerLocation: Codable, Equatable {
+    let countryCode: String
+    let city: String?
+    let point: GeographicPoint?
+
+    var countryName: String {
+        Locale(identifier: "ru_RU").localizedString(forRegionCode: countryCode) ?? countryCode
+    }
+
+    var label: String { [city, countryName].compactMap { $0 }.joined(separator: ", ") }
+
+    func validated() throws -> Self {
+        let code = countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard code.utf8.count == 2, code.utf8.allSatisfy({ (65...90).contains($0) }) else {
+            throw CatalogError.invalidCountry
+        }
+        guard point?.isValid != false else { throw CatalogError.invalidCoordinates }
+        let cleanCity = city?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self(countryCode: code, city: cleanCity?.isEmpty == false ? cleanCity : nil, point: point)
+    }
+}
+
 struct Server: Codable, Identifiable {
     var id = UUID()
     var name = ""
     var address = ""
     var notes = ""
     var sshPort: Int?
+    var location: ServerLocation?
 
     var port: Int { sshPort ?? 22 }
+    var endpoint: String { (address.contains(":") ? "[" + address + "]" : address) + ":" + String(port) }
 
     func validated() throws -> Server {
         var server = self
@@ -20,6 +51,7 @@ struct Server: Codable, Identifiable {
         guard !server.name.isEmpty else { throw CatalogError.missingName }
         guard Self.isHost(server.address) else { throw CatalogError.invalidAddress }
         guard (1...65535).contains(server.port) else { throw CatalogError.invalidPort }
+        server.location = try location?.validated()
         return server
     }
 
@@ -38,6 +70,8 @@ enum CatalogError: LocalizedError {
     case missingName
     case invalidAddress
     case invalidPort
+    case invalidCountry
+    case invalidCoordinates
     case unsupportedVersion(Int)
     case duplicateServer
 
@@ -49,6 +83,10 @@ enum CatalogError: LocalizedError {
             "Введите имя хоста, IPv4 или IPv6 без URL и порта."
         case .invalidPort:
             "Введите порт SSH от 1 до 65535."
+        case .invalidCountry:
+            "Выберите страну сервера."
+        case .invalidCoordinates:
+            "Укажите широту от −90 до 90 и долготу от −180 до 180."
         case .unsupportedVersion(let version):
             "Эта версия приложения не поддерживает формат каталога версии \(version)."
         case .duplicateServer:

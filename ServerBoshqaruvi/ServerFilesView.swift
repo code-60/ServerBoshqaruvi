@@ -23,6 +23,7 @@ final class ServerFiles {
     private(set) var path: String?
     private(set) var entries: [RemoteFile] = []
     private(set) var progress: (done: UInt64, total: UInt64)?
+    private(set) var activeTransferName: String?
     private(set) var message: String?
     private(set) var errorMessage: String?
     var selection: Data?
@@ -125,6 +126,8 @@ final class ServerFiles {
     }
 
     private func send(_ transfer: Transfer, replacing: Bool, using sftp: SFTPClient) async throws {
+        activeTransferName = transfer.name
+        defer { activeTransferName = nil }
         let scope = transfer.scope
         let access = scope.startAccessingSecurityScopedResource()
         defer { if access { scope.stopAccessingSecurityScopedResource() } }
@@ -152,11 +155,15 @@ struct ServerFilesView: View {
     private enum Picker { case upload, download(RemoteFile) }
 
     @Bindable var files: ServerFiles
+    @Environment(\.colorScheme) private var scheme
     @State private var picker: Picker = .upload
     @State private var showPicker = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Text("Файлы")
+                .font(.system(size: 28, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
             if let path = files.path {
                 HStack {
                     Button("На уровень выше", systemImage: "arrow.up") { files.browse(SFTPClient.parent(of: path)) }
@@ -164,7 +171,7 @@ struct ServerFilesView: View {
                         .help("На уровень выше")
                         .disabled(files.busy || path == "/")
                     Text(path).font(.body.monospaced()).textSelection(.enabled)
-                        .lineLimit(1).truncationMode(.head)
+                        .lineLimit(1).truncationMode(.head).help(path)
                     Spacer()
                     Button("Обновить папку", systemImage: "arrow.clockwise") { files.browse(path) }
                         .labelStyle(.iconOnly)
@@ -176,6 +183,7 @@ struct ServerFilesView: View {
                         picker = .upload
                         showPicker = true
                     }
+                    .buttonStyle(.borderedProminent)
                     Button("Скачать…", systemImage: "square.and.arrow.down") {
                         guard let file = files.selected else { return }
                         picker = .download(file)
@@ -200,32 +208,49 @@ struct ServerFilesView: View {
             if let message = files.message { Label(message, systemImage: "checkmark.circle").foregroundStyle(.teal) }
             if let error = files.errorMessage { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
 
-            if files.path != nil && files.entries.isEmpty && !files.busy {
-                Text("Папка пуста").foregroundStyle(.secondary)
+            Table(files.entries, selection: $files.selection) {
+                TableColumn("Имя") { entry in
+                    Label(entry.name, systemImage: symbol(entry.kind))
+                        .lineLimit(1).truncationMode(.middle).help(entry.name)
+                }
+                .width(min: 110, ideal: 230)
+                TableColumn("Размер") { entry in
+                    Text(entry.kind == .file ? entry.size.map(bytes) ?? "—" : "—")
+                        .monospacedDigit()
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .width(min: 65, ideal: 88, max: 110)
+                TableColumn("Изменён") { entry in
+                    Text(entry.modifiedAt?.formatted(date: .numeric, time: .shortened) ?? "—")
+                        .monospacedDigit().lineLimit(1)
+                }
+                .width(min: 105, ideal: 142, max: 185)
             }
-            LazyVStack(spacing: 2) {
-                ForEach(files.entries) { entry in
-                    Button {
-                        files.selection = entry.id
-                    } label: {
-                        HStack {
-                            Label(entry.name, systemImage: symbol(entry.kind))
-                                .lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            if let size = entry.size, entry.kind == .file {
-                                Text(bytes(size)).foregroundStyle(.secondary).monospacedDigit()
-                            }
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(files.selection == entry.id ? Color.accentColor.opacity(0.18) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 5))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+            .contextMenu(forSelectionType: Data.self, menu: { _ in
+                if files.selected?.kind == .directory {
+                    Button("Открыть папку", action: files.openSelected)
+                }
+            }, primaryAction: { entries in
+                guard entries.count == 1, !files.busy else { return }
+                files.selection = entries.first
+                files.openSelected()
+            })
+            .onKeyPress(.return) {
+                guard files.selected?.kind == .directory, !files.busy else { return .ignored }
+                files.openSelected()
+                return .handled
+            }
+            .overlay {
+                if files.path != nil && files.entries.isEmpty && !files.busy {
+                    Text("Папка пуста").foregroundStyle(.secondary).allowsHitTesting(false)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(DashboardColors(scheme).panel, in: RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(DashboardColors(scheme).border).allowsHitTesting(false))
             .disabled(files.busy)
+            Text("SFTP · SSH-сессия").font(.caption).foregroundStyle(.secondary)
         }
         .onAppear { if files.path == nil { files.browse(".") } }
         .fileImporter(isPresented: $showPicker, allowedContentTypes: pickerTypes) { result in
