@@ -17,6 +17,9 @@
 		2487708A1D4B409EA1156D09 = {isa = PBXBuildFile; productRef = 2487708A1D4B409EA1156D73; };
 		2487708A1D4B409EA1156D0A = {isa = PBXBuildFile; productRef = 2487708A1D4B409EA1156D74; };
 		2487708A1D4B409EA1156D0B = {isa = PBXBuildFile; productRef = 2487708A1D4B409EA1156D75; };
+		2487708A1D4B409EA1156D0C = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1B; };
+		2487708A1D4B409EA1156D0D = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1C; };
+		2487708A1D4B409EA1156D0E = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1D; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +33,9 @@
 		2487708A1D4B409EA1156D18 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerOverview.swift; sourceTree = "<group>"; };
 		2487708A1D4B409EA1156D19 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHConnection.swift; sourceTree = "<group>"; };
 		2487708A1D4B409EA1156D1A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerOverviewView.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D1B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SFTPChannel.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D1C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SFTPClient.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D1D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerFilesView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -59,6 +65,9 @@
 				2487708A1D4B409EA1156D18,
 				2487708A1D4B409EA1156D19,
 				2487708A1D4B409EA1156D1A,
+				2487708A1D4B409EA1156D1B,
+				2487708A1D4B409EA1156D1C,
+				2487708A1D4B409EA1156D1D,
 			);
 			path = ServerBoshqaruvi;
 			sourceTree = "<group>";
@@ -128,6 +137,9 @@
 				2487708A1D4B409EA1156D06,
 				2487708A1D4B409EA1156D07,
 				2487708A1D4B409EA1156D08,
+				2487708A1D4B409EA1156D0C,
+				2487708A1D4B409EA1156D0D,
+				2487708A1D4B409EA1156D0E,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -141,11 +153,11 @@
 				CODE_SIGN_ENTITLEMENTS = ServerBoshqaruvi/ServerBoshqaruvi.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
@@ -159,11 +171,11 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};

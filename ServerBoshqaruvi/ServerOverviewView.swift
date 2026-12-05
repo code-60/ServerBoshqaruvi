@@ -1,9 +1,14 @@
 import SwiftUI
 
 struct ServerOverviewView: View {
+    private enum Section: String { case overview = "Обзор", files = "Файлы" }
+
     let server: Server
+    @State private var section: Section = .overview
     @State private var showLogin = false
     @State private var session: SSHConnection?
+    @State private var sessionWatcher: Task<Void, Never>?
+    @State private var files: ServerFiles?
     @State private var overview: ServerOverview?
     @State private var refreshTask: Task<Void, Never>?
     @State private var errorMessage: String?
@@ -11,11 +16,23 @@ struct ServerOverviewView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Обзор").font(.title2.weight(.semibold))
+                if session != nil {
+                    Picker("Раздел", selection: $section) {
+                        Text(Section.overview.rawValue).tag(Section.overview)
+                        Text(Section.files.rawValue).tag(Section.files)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 175)
+                } else {
+                    Text("Обзор").font(.title2.weight(.semibold))
+                }
                 Spacer()
                 if session != nil {
-                    Button("Обновить", systemImage: "arrow.clockwise", action: refresh)
-                        .disabled(refreshTask != nil)
+                    if section == .overview {
+                        Button("Обновить", systemImage: "arrow.clockwise", action: refresh)
+                            .disabled(refreshTask != nil)
+                    }
                     Button("Отключиться", action: disconnect)
                 } else {
                     Button("Подключиться по SSH", systemImage: "network") { showLogin = true }
@@ -28,29 +45,34 @@ struct ServerOverviewView: View {
                     .foregroundStyle(.red)
             }
 
-            if refreshTask != nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Получаю данные сервера").foregroundStyle(.secondary)
-                }
-            }
-
-            if let overview {
-                metrics(overview)
-                disks(overview)
-                processes(overview)
-                Text("Обновлено \(overview.fetchedAt.formatted(date: .omitted, time: .standard))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if section == .files, let files {
+                ServerFilesView(files: files)
+            } else {
+                overviewContent
             }
         }
         .sheet(isPresented: $showLogin) {
-            SSHLoginView(server: server) { connection in
-                session = connection
-                refresh()
-            }
+            SSHLoginView(server: server, didConnect: connected)
         }
         .onDisappear(perform: disconnect)
+    }
+
+    @ViewBuilder
+    private var overviewContent: some View {
+        if refreshTask != nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Получаю данные сервера").foregroundStyle(.secondary)
+            }
+        }
+        if let overview {
+            metrics(overview)
+            disks(overview)
+            processes(overview)
+            Text("Обновлено \(overview.fetchedAt.formatted(date: .omitted, time: .standard))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func metrics(_ overview: ServerOverview) -> some View {
@@ -112,6 +134,18 @@ struct ServerOverviewView: View {
         }
     }
 
+    private func connected(_ connection: SSHConnection) {
+        session = connection
+        files = ServerFiles(connection: connection)
+        sessionWatcher = Task {
+            await connection.waitForClose()
+            guard !Task.isCancelled else { return }
+            disconnect()
+            errorMessage = SSHFailure.connectionLost.localizedDescription
+        }
+        refresh()
+    }
+
     private func refresh() {
         guard refreshTask == nil, let session else { return }
         errorMessage = nil
@@ -123,8 +157,6 @@ struct ServerOverviewView: View {
                 overview = snapshot
             } catch {
                 guard !Task.isCancelled else { return }
-                session.close()
-                self.session = nil
                 errorMessage = error.localizedDescription
             }
         }
@@ -133,8 +165,13 @@ struct ServerOverviewView: View {
     private func disconnect() {
         refreshTask?.cancel()
         refreshTask = nil
+        sessionWatcher?.cancel()
+        sessionWatcher = nil
+        files?.close()
+        files = nil
         session?.close()
         session = nil
+        section = .overview
     }
 
     private static func bytes(_ value: Int64) -> String {

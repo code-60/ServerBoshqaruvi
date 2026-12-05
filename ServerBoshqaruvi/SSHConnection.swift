@@ -45,6 +45,16 @@ enum SSHFailure: LocalizedError {
 struct SSHConnection: Sendable {
     private let channel: Channel
 
+    var isActive: Bool { channel.isActive }
+
+    func waitForClose() async {
+        _ = try? await channel.closeFuture.get()
+    }
+
+    func openSFTP() async throws -> SFTPClient {
+        try await SFTPClient.open(on: channel)
+    }
+
     static func connect(address: String, port: Int, password: String, trustedFingerprint: String?) async throws -> SSHConnection {
         let loop = MultiThreadedEventLoopGroup.singleton.next()
         let authenticated = loop.makePromise(of: Void.self)
@@ -93,7 +103,6 @@ struct SSHConnection: Sendable {
         let result = loop.makePromise(of: String.self)
         let timeout = loop.scheduleTask(in: .seconds(12)) {
             result.fail(SSHFailure.timedOut)
-            channel.close(promise: nil)
         }
         defer { timeout.cancel() }
 
@@ -106,6 +115,9 @@ struct SSHConnection: Sendable {
                         try channel.pipeline.syncOperations.addHandler(OverviewCommandHandler(result))
                     }
                 }
+                child.futureResult.whenSuccess { child in
+                    result.futureResult.whenFailure { _ in child.close(promise: nil) }
+                }
                 child.futureResult.cascadeFailure(to: result)
             } catch {
                 result.fail(error)
@@ -116,7 +128,7 @@ struct SSHConnection: Sendable {
             let output = try await withTaskCancellationHandler {
                 try await result.futureResult.get()
             } onCancel: {
-                close()
+                result.fail(CancellationError())
             }
             try Task.checkCancellation()
             return try ServerOverview(output: output)
