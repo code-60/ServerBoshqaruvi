@@ -1,0 +1,237 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		2487708A1D4B409EA1156D01 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D11; };
+		2487708A1D4B409EA1156D02 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D12; };
+		2487708A1D4B409EA1156D03 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D13; };
+		2487708A1D4B409EA1156D04 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D14; };
+		2487708A1D4B409EA1156D05 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D15; };
+		2487708A1D4B409EA1156D06 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D18; };
+		2487708A1D4B409EA1156D07 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D19; };
+		2487708A1D4B409EA1156D08 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1A; };
+		2487708A1D4B409EA1156D09 = {isa = PBXBuildFile; productRef = 2487708A1D4B409EA1156D73; };
+		2487708A1D4B409EA1156D0A = {isa = PBXBuildFile; productRef = 2487708A1D4B409EA1156D74; };
+		2487708A1D4B409EA1156D0B = {isa = PBXBuildFile; productRef = 2487708A1D4B409EA1156D75; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		2487708A1D4B409EA1156D11 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerBoshqaruviApp.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D12 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerCatalog.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D13 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogView.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D14 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerEditor.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D15 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D16 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ServerBoshqaruvi.entitlements; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D17 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ServerBoshqaruvi.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2487708A1D4B409EA1156D18 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerOverview.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D19 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHConnection.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D1A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerOverviewView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		2487708A1D4B409EA1156D31 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (2487708A1D4B409EA1156D09, 2487708A1D4B409EA1156D0A, 2487708A1D4B409EA1156D0B);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		2487708A1D4B409EA1156D21 = {
+			isa = PBXGroup;
+			children = (2487708A1D4B409EA1156D22, 2487708A1D4B409EA1156D23);
+			sourceTree = "<group>";
+		};
+		2487708A1D4B409EA1156D22 = {
+			isa = PBXGroup;
+			children = (
+				2487708A1D4B409EA1156D11,
+				2487708A1D4B409EA1156D12,
+				2487708A1D4B409EA1156D13,
+				2487708A1D4B409EA1156D14,
+				2487708A1D4B409EA1156D15,
+				2487708A1D4B409EA1156D16,
+				2487708A1D4B409EA1156D18,
+				2487708A1D4B409EA1156D19,
+				2487708A1D4B409EA1156D1A,
+			);
+			path = ServerBoshqaruvi;
+			sourceTree = "<group>";
+		};
+		2487708A1D4B409EA1156D23 = {
+			isa = PBXGroup;
+			children = (2487708A1D4B409EA1156D17);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		2487708A1D4B409EA1156D41 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2487708A1D4B409EA1156D61;
+			buildPhases = (2487708A1D4B409EA1156D32, 2487708A1D4B409EA1156D31, 2487708A1D4B409EA1156D33);
+			buildRules = ();
+			dependencies = ();
+			name = ServerBoshqaruvi;
+			packageProductDependencies = (2487708A1D4B409EA1156D73, 2487708A1D4B409EA1156D74, 2487708A1D4B409EA1156D75);
+			productName = ServerBoshqaruvi;
+			productReference = 2487708A1D4B409EA1156D17;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		2487708A1D4B409EA1156D42 = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 2720;
+				TargetAttributes = { 2487708A1D4B409EA1156D41 = { CreatedOnToolsVersion = 27.2; }; };
+			};
+			buildConfigurationList = 2487708A1D4B409EA1156D62;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = ru;
+			hasScannedForEncodings = 0;
+			knownRegions = (ru, Base);
+			mainGroup = 2487708A1D4B409EA1156D21;
+			packageReferences = (2487708A1D4B409EA1156D71, 2487708A1D4B409EA1156D72);
+			productRefGroup = 2487708A1D4B409EA1156D23;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (2487708A1D4B409EA1156D41);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		2487708A1D4B409EA1156D33 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (2487708A1D4B409EA1156D05);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		2487708A1D4B409EA1156D32 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2487708A1D4B409EA1156D01,
+				2487708A1D4B409EA1156D02,
+				2487708A1D4B409EA1156D03,
+				2487708A1D4B409EA1156D04,
+				2487708A1D4B409EA1156D06,
+				2487708A1D4B409EA1156D07,
+				2487708A1D4B409EA1156D08,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		2487708A1D4B409EA1156D51 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = ServerBoshqaruvi/ServerBoshqaruvi.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 2;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		2487708A1D4B409EA1156D52 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = ServerBoshqaruvi/ServerBoshqaruvi.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 2;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		2487708A1D4B409EA1156D53 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		2487708A1D4B409EA1156D54 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		2487708A1D4B409EA1156D61 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (2487708A1D4B409EA1156D51, 2487708A1D4B409EA1156D52);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		2487708A1D4B409EA1156D62 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (2487708A1D4B409EA1156D53, 2487708A1D4B409EA1156D54);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		2487708A1D4B409EA1156D71 = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-nio-ssh.git";
+			requirement = {kind = exactVersion; version = 0.15.0; };
+		};
+		2487708A1D4B409EA1156D72 = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-nio.git";
+			requirement = {kind = upToNextMajorVersion; minimumVersion = 2.81.0; };
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		2487708A1D4B409EA1156D73 = {isa = XCSwiftPackageProductDependency; package = 2487708A1D4B409EA1156D71; productName = NIOSSH; };
+		2487708A1D4B409EA1156D74 = {isa = XCSwiftPackageProductDependency; package = 2487708A1D4B409EA1156D72; productName = NIOCore; };
+		2487708A1D4B409EA1156D75 = {isa = XCSwiftPackageProductDependency; package = 2487708A1D4B409EA1156D72; productName = NIOPosix; };
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 2487708A1D4B409EA1156D42;
+}
