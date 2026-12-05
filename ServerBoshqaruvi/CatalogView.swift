@@ -170,31 +170,19 @@ struct CatalogView: View {
     private var home: some View {
         GeometryReader { proxy in
             let compact = proxy.size.width < 900
-            let inset: CGFloat = compact ? 12 : 20
             let listWidth = compact ? 248 : min(360, max(300, proxy.size.width * 0.29))
-            VStack(alignment: .leading, spacing: compact ? 12 : 16) {
-                HStack(spacing: 11) {
-                    RackMark(color: palette.marker)
-                        .padding(7)
-                        .frame(width: 36, height: 36)
-                        .background(palette.selection, in: RoundedRectangle(cornerRadius: 8))
-                    Text("Серверы")
-                        .font(.system(size: compact ? 25 : 30, weight: .semibold))
-                        .accessibilityAddTraits(.isHeader)
-                }
-                HStack(spacing: compact ? 10 : 14) {
-                    WorldMapView(servers: visibleServers, selection: selection) { selection = $0 }
-                        .layoutPriority(1)
-                    serverList.frame(width: listWidth)
-                }
+            HStack(spacing: compact ? 10 : 14) {
+                WorldMapView(servers: visibleServers, selection: selection) { selection = $0 }
+                    .layoutPriority(1)
+                serverList.frame(width: listWidth)
             }
-            .padding(inset)
+            .padding(compact ? 10 : 14)
         }
-        .navigationTitle("ServerBoshqaruvi")
+        .navigationTitle("Серверы")
     }
 
     private var serverList: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Мои серверы")
                     .font(.system(size: 17, weight: .semibold))
@@ -204,13 +192,11 @@ struct CatalogView: View {
                 if !visibleServers.isEmpty {
                     Text(visibleServers.count, format: .number)
                         .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(palette.marker)
-                        .padding(.vertical, 3).padding(.horizontal, 6)
-                        .background(palette.selection, in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(palette.secondary)
                         .accessibilityLabel("Серверов в списке: " + String(visibleServers.count))
                 }
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 4).padding(.bottom, 4)
             if catalog.servers.isEmpty {
                 ContentUnavailableView {
                     Label("Каталог пуст", systemImage: "server.rack")
@@ -260,15 +246,17 @@ struct CatalogView: View {
                 selection = server.id
             } label: {
                 HStack(alignment: .center, spacing: 8) {
-                    RackMark(color: isSelected ? palette.marker : palette.secondary)
-                        .padding(5)
+                    Image(systemName: "server.rack")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(isSelected ? palette.marker : palette.secondary)
                         .frame(width: 28, height: 28)
                         .background(isSelected ? palette.panel : palette.raised,
                                     in: RoundedRectangle(cornerRadius: 6))
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(server.name)
                             .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
+                            .lineLimit(2)
                         Text(server.location?.label ?? "Место не указано")
                             .font(.caption)
                             .foregroundStyle(palette.secondary)
@@ -306,12 +294,6 @@ struct CatalogView: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 11)
         .background(isSelected ? palette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(alignment: .leading) {
-            if isSelected {
-                Capsule().fill(palette.marker).frame(width: 3).padding(.vertical, 7)
-                    .allowsHitTesting(false)
-            }
-        }
         .overlay(alignment: .bottom) {
             if !isSelected {
                 Rectangle().fill(palette.border).frame(height: 1).padding(.horizontal, 8)
@@ -319,8 +301,10 @@ struct CatalogView: View {
             }
         }
         .overlay {
-            if isSelected && contrast == .increased {
-                RoundedRectangle(cornerRadius: 8).strokeBorder(palette.marker).allowsHitTesting(false)
+            if isSelected {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(palette.marker.opacity(contrast == .increased ? 1 : 0.48))
+                    .allowsHitTesting(false)
             }
         }
         .contextMenu { serverActions(server) }

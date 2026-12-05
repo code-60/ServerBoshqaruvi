@@ -4,10 +4,12 @@ struct WorldGeography {
     private struct DataFile: Decodable {
         let countries: [String: [Double]]
         let rings: [[Double]]
+        let regions: [String: [Int]]
     }
 
     let countries: [String: GeographicPoint]
     let outlines: Path
+    let regions: [String: Path]
 
     static let bundled: Self? = {
         guard let url = Bundle.main.url(forResource: "WorldGeography", withExtension: "json"),
@@ -20,18 +22,33 @@ struct WorldGeography {
             let point = GeographicPoint(latitude: values[1], longitude: values[0])
             return point.isValid ? point : nil
         }
-        let outlines = Path { path in
-            for ring in file.rings where ring.count >= 6 && ring.count.isMultiple(of: 2) {
-                path.move(to: CGPoint(x: ring[0], y: -ring[1]))
+        let rings = file.rings.map { ring in
+            Path { path in
+                guard ring.count >= 6, ring.count.isMultiple(of: 2) else { return }
+                path.move(to: project(latitude: ring[1], longitude: ring[0]))
                 for index in stride(from: 2, to: ring.count, by: 2) {
-                    path.addLine(to: CGPoint(x: ring[index], y: -ring[index + 1]))
+                    path.addLine(to: project(latitude: ring[index + 1], longitude: ring[index]))
                 }
                 path.closeSubpath()
             }
         }
+        let outlines = Path { path in
+            for ring in rings { path.addPath(ring) }
+        }
+        let regions = file.regions.mapValues { indices in
+            Path { path in
+                for index in indices where rings.indices.contains(index) { path.addPath(rings[index]) }
+            }
+        }
         guard !countries.isEmpty, !outlines.isEmpty else { return nil }
-        return Self(countries: countries, outlines: outlines)
+        return Self(countries: countries, outlines: outlines, regions: regions)
     }()
+
+    static func project(latitude: Double, longitude: Double) -> CGPoint {
+        // Bound the Mercator projection at the poles so the camera stays finite.
+        let radians = min(85, max(-85, latitude)) * .pi / 180
+        return CGPoint(x: longitude, y: -log(tan(.pi / 4 + radians / 2)) * 180 / .pi)
+    }
 }
 
 struct WorldMapView: View {
@@ -54,7 +71,7 @@ struct WorldMapView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var center = GeographicPoint(latitude: 0, longitude: 0)
+    @State private var center = CGPoint.zero
     @State private var zoom = 1.0
     @GestureState private var pan = CGSize.zero
     @GestureState private var magnification = 1.0
@@ -82,22 +99,25 @@ struct WorldMapView: View {
             else { return nil }
             return Pin(server: server, point: point)
         }
-        let points = pins.map(\.point)
+        let points = pins.map { WorldGeography.project(latitude: $0.point.latitude, longitude: $0.point.longitude) }
+        let region = pins.first { $0.id == selection }.flatMap { pin in
+            pin.server.location.flatMap { geography.regions[$0.countryCode] }
+        }
 
         return GeometryReader { proxy in
             let size = proxy.size
             let base = baseScale(size)
             let scale = base * min(max(zoom * magnification, 1), 20)
             let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
-                                              tx: size.width / 2 - center.longitude * scale + pan.width,
-                                              ty: size.height / 2 + center.latitude * scale + pan.height)
+                                              tx: size.width / 2 - center.x * scale + pan.width,
+                                              ty: size.height / 2 - center.y * scale + pan.height)
             let markers = markers(for: pins, in: size, transform: transform)
             ZStack {
-                mapSurface(geography, transform: transform)
-                .contentShape(Rectangle())
-                .gesture(drag(scale: scale))
-                .simultaneousGesture(pinch)
-                .accessibilityHidden(true)
+                mapSurface(geography, region: region, transform: transform)
+                    .contentShape(Rectangle())
+                    .gesture(drag(scale: scale))
+                    .simultaneousGesture(pinch)
+                    .accessibilityHidden(true)
 
                 ForEach(markers) { marker in
                     mapMarker(marker)
@@ -146,7 +166,9 @@ struct WorldMapView: View {
                 guard let pin = pins.first(where: { $0.id == id }) else { return }
                 let position = project(pin.point, with: transform)
                 if !CGRect(origin: .zero, size: size).insetBy(dx: 24, dy: 24).contains(position) {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { center = pin.point }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        center = WorldGeography.project(latitude: pin.point.latitude, longitude: pin.point.longitude)
+                    }
                 }
             }
         }
@@ -154,39 +176,40 @@ struct WorldMapView: View {
         .accessibilityLabel("Карта серверов")
     }
 
-    private func mapSurface(_ geography: WorldGeography, transform: CGAffineTransform) -> some View {
+    private func mapSurface(_ geography: WorldGeography, region: Path?, transform: CGAffineTransform) -> some View {
         Canvas { context, size in
             let land = geography.outlines.applying(transform)
             let grid = Self.graticule.applying(transform)
-            let outlineOpacity = contrast == .increased ? 0.78 : 0.57
-            context.stroke(grid, with: .color(palette.landLine.opacity(0.23)),
-                           style: StrokeStyle(lineWidth: 0.7, dash: [2, 4]))
-            context.fill(land, with: .color(palette.land), style: FillStyle(eoFill: true))
-            if contrast != .increased {
-                var texture = context
-                texture.clip(to: land, style: FillStyle(eoFill: true))
-                let dots = Path { path in
-                    for y in stride(from: 3.0, to: Double(size.height), by: 7) {
-                        for x in stride(from: 3.0, to: Double(size.width), by: 7) {
-                            path.addEllipse(in: CGRect(x: x, y: y, width: 1.15, height: 1.15))
-                        }
-                    }
-                }
-                texture.fill(dots, with: .color(palette.landLine.opacity(0.38)))
-                texture.stroke(grid, with: .color(palette.landLine.opacity(0.15)), lineWidth: 0.65)
+            let highlight = region?.applying(transform)
+            let outlineOpacity = contrast == .increased ? 0.85 : 0.55
+            let start = CGPoint(x: size.width * 0.82, y: 0)
+            let end = CGPoint(x: size.width * 0.22, y: size.height)
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
+                Gradient(colors: [palette.water, palette.panel]), startPoint: start, endPoint: end
+            ))
+            context.stroke(grid, with: .color(palette.landLine.opacity(0.25)),
+                           style: StrokeStyle(lineWidth: 0.6, dash: [2, 5]))
+            context.fill(land, with: .linearGradient(
+                Gradient(colors: [palette.land, palette.land.opacity(0.64)]), startPoint: start, endPoint: end
+            ), style: FillStyle(eoFill: true))
+            if let highlight {
+                context.fill(highlight, with: .color(palette.mapSelection), style: FillStyle(eoFill: true))
             }
-            context.stroke(land, with: .color(palette.landLine.opacity(outlineOpacity)), lineWidth: 0.7)
+            context.stroke(land, with: .color(palette.landLine.opacity(outlineOpacity)), lineWidth: 0.65)
+            if let highlight {
+                context.stroke(highlight, with: .color(palette.marker.opacity(0.85)), lineWidth: 1)
+            }
         }
     }
 
     private static let graticule = Path { path in
-        for longitude in stride(from: -180, through: 180, by: 15) {
-            path.move(to: CGPoint(x: longitude, y: -90))
-            path.addLine(to: CGPoint(x: longitude, y: 90))
+        for longitude in stride(from: -180.0, through: 180, by: 15) {
+            path.move(to: WorldGeography.project(latitude: 83, longitude: longitude))
+            path.addLine(to: WorldGeography.project(latitude: -83, longitude: longitude))
         }
-        for latitude in stride(from: -75, through: 75, by: 15) {
-            path.move(to: CGPoint(x: -180, y: -latitude))
-            path.addLine(to: CGPoint(x: 180, y: -latitude))
+        for latitude in stride(from: -75.0, through: 75, by: 15) {
+            path.move(to: WorldGeography.project(latitude: latitude, longitude: -180))
+            path.addLine(to: WorldGeography.project(latitude: latitude, longitude: 180))
         }
     }
 
@@ -254,13 +277,13 @@ struct WorldMapView: View {
     private func markerLabel(count: Int, selected: Bool) -> some View {
         ZStack {
             if selected {
-                MapMarkerShape().stroke(palette.marker.opacity(0.5), lineWidth: 1)
+                Circle().stroke(palette.marker.opacity(0.46), lineWidth: 1)
                     .frame(width: 31, height: 30)
             }
-            MapMarkerShape()
+            Circle()
                 .fill(selected ? palette.marker : palette.panel)
-                .overlay(MapMarkerShape().stroke(palette.marker, lineWidth: 1.1))
-                .frame(width: count == 1 ? 19 : 26, height: count == 1 ? 19 : 24)
+                .overlay(Circle().stroke(palette.marker, lineWidth: 1.1))
+                .frame(width: count == 1 ? 16 : 25, height: count == 1 ? 16 : 25)
             if count == 1 {
                 Circle().fill(selected ? palette.markerInk : palette.marker).frame(width: 5, height: 5)
             } else {
@@ -295,27 +318,27 @@ struct WorldMapView: View {
     }
 
     private func project(_ point: GeographicPoint, with transform: CGAffineTransform) -> CGPoint {
-        CGPoint(x: point.longitude, y: -point.latitude).applying(transform)
+        WorldGeography.project(latitude: point.latitude, longitude: point.longitude).applying(transform)
     }
 
     private func baseScale(_ size: CGSize) -> Double {
-        max(0.01, min((size.width - 32) / 360, (size.height - 38) / 180))
+        max(0.01, min((size.width - 32) / 360, (size.height - 38) / 250))
     }
 
-    private func fit(_ points: [GeographicPoint], in size: CGSize) {
+    private func fit(_ points: [CGPoint], in size: CGSize) {
         guard let first = points.first else {
-            center = GeographicPoint(latitude: 0, longitude: 0)
+            center = .zero
             zoom = 1
             return
         }
-        let lat = points.map(\.latitude)
-        let lon = points.map(\.longitude)
-        let south = lat.min() ?? first.latitude
-        let north = lat.max() ?? first.latitude
-        let west = lon.min() ?? first.longitude
-        let east = lon.max() ?? first.longitude
-        center = GeographicPoint(latitude: (north + south) / 2, longitude: (east + west) / 2)
-        let scale = min((size.width - 80) / max(30, east - west), (size.height - 80) / max(28, north - south))
+        let vertical = points.map(\.y)
+        let horizontal = points.map(\.x)
+        let top = vertical.min() ?? first.y
+        let bottom = vertical.max() ?? first.y
+        let west = horizontal.min() ?? first.x
+        let east = horizontal.max() ?? first.x
+        center = CGPoint(x: (east + west) / 2, y: (top + bottom) / 2)
+        let scale = min((size.width - 92) / max(38, east - west), (size.height - 92) / max(36, bottom - top))
         zoom = min(6, max(1, scale / baseScale(size)))
     }
 
@@ -323,8 +346,8 @@ struct WorldMapView: View {
         DragGesture()
             .updating($pan) { value, state, _ in state = value.translation }
             .onEnded { value in
-                center = GeographicPoint(latitude: min(90, max(-90, center.latitude + value.translation.height / scale)),
-                                         longitude: min(180, max(-180, center.longitude - value.translation.width / scale)))
+                center = CGPoint(x: min(180, max(-180, center.x - value.translation.width / scale)),
+                                 y: min(180, max(-180, center.y - value.translation.height / scale)))
             }
     }
 
@@ -332,20 +355,5 @@ struct WorldMapView: View {
         MagnifyGesture()
             .updating($magnification) { value, state, _ in state = value.magnification }
             .onEnded { value in zoom = min(20, max(1, zoom * value.magnification)) }
-    }
-}
-
-private struct MapMarkerShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let inset = rect.width * 0.23
-        return Path { path in
-            path.move(to: CGPoint(x: rect.minX + inset, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX - inset, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
-            path.addLine(to: CGPoint(x: rect.maxX - inset, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.minX + inset, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.midY))
-            path.closeSubpath()
-        }
     }
 }

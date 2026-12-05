@@ -10,6 +10,7 @@ struct ServerBoshqaruviApp: App {
                 .frame(minWidth: 680, minHeight: 420)
         }
         .defaultSize(width: 1200, height: 760)
+        .windowToolbarStyle(.unified)
     }
 }
 
@@ -18,21 +19,22 @@ struct DashboardColors {
 
     init(_ scheme: ColorScheme) { dark = scheme == .dark }
 
-    var background: Color { color(0x141916, 0xEEF1E9) }
-    var panel: Color { color(0x1B221D, 0xF9FAF4) }
-    var raised: Color { color(0x252F27, 0xE5ECE0) }
-    var border: Color { color(0x3D4B40, 0xC7D1C4) }
-    var text: Color { color(0xF4F4E9, 0x1B271E) }
-    var secondary: Color { color(0xACBBAE, 0x536358) }
-    var selection: Color { color(0x303E2C, 0xE0EDD2) }
-    var marker: Color { color(0xCBE891, 0x395C25) }
-    var markerInk: Color { color(0x202C18, 0xFFFFFF) }
-    var success: Color { color(0xA6D7B5, 0x286545) }
-    var error: Color { color(0xFFA896, 0x922C26) }
-    var accent: Color { color(0x4B6C34, 0x405E29) }
-    var water: Color { color(0x111813, 0xE0E8DD) }
-    var land: Color { color(0x29382F, 0xBFCDBD) }
-    var landLine: Color { color(0x899E8E, 0x536C5B) }
+    var background: Color { color(0x111925, 0xEDF1F6) }
+    var panel: Color { color(0x192433, 0xFAFCFE) }
+    var raised: Color { color(0x243247, 0xE6EDF5) }
+    var border: Color { color(0x394A61, 0xC7D3E0) }
+    var text: Color { color(0xF1F5FD, 0x19283B) }
+    var secondary: Color { color(0xAEBED3, 0x4C6078) }
+    var selection: Color { color(0x263E5B, 0xDDEAFB) }
+    var marker: Color { color(0x8CC4FA, 0x285989) }
+    var markerInk: Color { color(0x122337, 0xFFFFFF) }
+    var success: Color { color(0x91DAC4, 0x23614F) }
+    var error: Color { color(0xFFA99E, 0x922C26) }
+    var accent: Color { color(0x375F8B, 0x315A89) }
+    var water: Color { color(0x0A1524, 0xE0EAF3) }
+    var land: Color { color(0x20354D, 0xBCD0DF) }
+    var landLine: Color { color(0x6886A3, 0x536D84) }
+    var mapSelection: Color { color(0x365F88, 0x8FBBE1) }
 
     private func color(_ darkValue: UInt32, _ lightValue: UInt32) -> Color {
         let value = dark ? darkValue : lightValue

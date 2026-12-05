@@ -58,8 +58,6 @@ struct ServerWorkspaceView: View {
                     Divider()
                 }
                 VStack(spacing: 0) {
-                    workspaceHeader
-                    Divider()
                     if section == .files, let files {
                         ServerFilesView(files: files)
                             .padding(compact ? 16 : 24)
@@ -75,6 +73,7 @@ struct ServerWorkspaceView: View {
             }
         }
         .navigationTitle(server.name)
+        .toolbar { workspaceToolbar }
         .onAppear {
             if let session, sessionWatcher == nil { observe(session) }
         }
@@ -93,50 +92,43 @@ struct ServerWorkspaceView: View {
         .onDisappear(perform: disconnect)
     }
 
-    private var workspaceHeader: some View {
-        HStack(spacing: 10) {
+    @ToolbarContentBuilder
+    private var workspaceToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
             Button(sidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель", systemImage: "sidebar.left") {
                 sidebarVisible.toggle()
             }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.borderless)
             .help(sidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель")
             Button("Серверы", systemImage: "chevron.left", action: requestLeave)
-                .buttonStyle(.borderless)
-            Divider().frame(height: 18)
-            Text(server.name).font(.headline).lineLimit(1).help(server.name)
-            Spacer(minLength: 4)
+                .help("Вернуться к списку серверов")
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
             if session != nil {
                 HStack(spacing: 5) {
                     Circle().fill(palette.success).frame(width: 6, height: 6).accessibilityHidden(true)
-                    Text("Подключено")
+                    Text("Подключено").font(.caption).foregroundStyle(palette.success)
                 }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.success)
-                    .padding(.horizontal, 8).padding(.vertical, 5)
-                    .background(palette.raised, in: RoundedRectangle(cornerRadius: 5))
-                    .fixedSize()
-                Button("Отключить", action: requestLeave)
-                    .buttonStyle(DashboardActionStyle(colors: palette))
+                .fixedSize()
+                .help("Активный SSH-сеанс")
+                Button("Отключить", systemImage: "power", action: requestLeave)
+                    .help("Отключить SSH")
             } else {
-                Button("Подключиться снова") { showLogin = true }
+                Button("Подключиться снова", systemImage: "bolt.horizontal.circle") { showLogin = true }
                     .buttonStyle(.borderedProminent)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.panel)
     }
 
     private var sidebar: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 7) {
-                    RackMark(color: palette.marker).frame(width: 23, height: 23)
-                    Text("ServerBoshqaruvi").font(.caption.weight(.semibold)).lineLimit(1)
+                    Image(systemName: "server.rack").accessibilityHidden(true)
+                    Text(server.endpoint).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
                 }
+                .foregroundStyle(palette.secondary)
                 .padding(.horizontal, 8).padding(.vertical, 9)
+                .help(server.endpoint)
                 Divider().padding(.bottom, 6)
                 ForEach(Section.allCases) { item in
                     Button {
@@ -149,16 +141,10 @@ struct ServerWorkspaceView: View {
                                 Text("Готовится").font(.caption2)
                             }
                         }
-                        .foregroundStyle(section == item ? palette.marker : (item.isAvailable ? palette.text : palette.secondary))
+                        .foregroundStyle(item.isAvailable ? palette.text : palette.secondary)
                         .padding(.horizontal, 9)
                         .frame(height: 34)
                         .background(section == item ? palette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(alignment: .leading) {
-                            if section == item {
-                                Capsule().fill(palette.marker).frame(width: 3).padding(.vertical, 6)
-                                    .allowsHitTesting(false)
-                            }
-                        }
                         .overlay {
                             if section == item && contrast == .increased {
                                 RoundedRectangle(cornerRadius: 8).strokeBorder(palette.marker).allowsHitTesting(false)
@@ -231,83 +217,97 @@ struct ServerWorkspaceView: View {
     }
 
     private func metrics(_ overview: ServerOverview, width: CGFloat) -> some View {
-        let used = overview.memoryTotal - overview.memoryAvailable
-        let disk = overview.disks.first { $0.mount == "/" }
-        let layout = width >= 580 ? AnyLayout(HStackLayout(alignment: .center, spacing: 14))
-                                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
-        return layout {
-            loadReadout(overview.load)
-            VStack(spacing: 11) {
-                capacity("Память", symbol: "memorychip", used: used, total: overview.memoryTotal, color: palette.marker)
-                Divider()
-                capacity("Диск /", symbol: "internaldrive", used: disk?.used, total: disk?.total, color: palette.success)
+        let root = overview.disks.first { $0.mount == "/" }
+        let load = loadReadout(overview.load)
+        let memory = capacity("Память", symbol: "memorychip",
+                              used: overview.memoryTotal - overview.memoryAvailable,
+                              total: overview.memoryTotal, color: palette.marker)
+        let disk = capacity("Диск /", symbol: "internaldrive", used: root?.used,
+                            total: root?.total, color: palette.success)
+        return Group {
+            if width >= 710 {
+                HStack(alignment: .top, spacing: 12) {
+                    load
+                    memory
+                    disk
+                }
+            } else {
+                VStack(spacing: 12) {
+                    load
+                    if width >= 420 {
+                        HStack(alignment: .top, spacing: 12) {
+                            memory
+                            disk
+                        }
+                    } else {
+                        memory
+                        disk
+                    }
+                }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.raised, in: RoundedRectangle(cornerRadius: 10))
         }
-        .padding(12)
-        .background(palette.panel, in: RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(palette.border).allowsHitTesting(false))
     }
 
     private func loadReadout(_ load: [Double]) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Label("Средняя нагрузка", systemImage: "cpu")
-                .font(.headline)
-                .foregroundStyle(palette.secondary)
+        panel("Средняя нагрузка", symbol: "waveform.path") {
+            Divider()
             HStack(alignment: .top, spacing: 8) {
                 ForEach(Array(zip([1, 5, 15], load)), id: \.0) { minute, value in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(value, format: .number.precision(.fractionLength(2)))
-                            .font(.system(size: minute == 1 ? 37 : 26, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(minute == 1 ? palette.marker : palette.text)
-                            .lineLimit(1).minimumScaleFactor(0.57)
-                            .textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 6) {
                         Text("\(minute) мин")
                             .font(.caption).monospacedDigit()
                             .foregroundStyle(palette.secondary)
+                        Text(value, format: .number.precision(.fractionLength(2)))
+                            .font(.system(size: minute == 1 ? 29 : 22, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(minute == 1 ? palette.marker : palette.text)
+                            .lineLimit(1).minimumScaleFactor(0.57)
+                            .textSelection(.enabled)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 59, alignment: .bottomLeading)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                     .accessibilityElement(children: .combine)
                 }
             }
-            Rectangle().fill(palette.border).frame(height: 1)
+            .frame(height: 68, alignment: .center)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func capacity(_ title: String, symbol: String, used: Int64?, total: Int64?, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Label(title, systemImage: symbol).font(.subheadline.weight(.semibold)).fixedSize()
-                Spacer(minLength: 3)
+        panel(title, symbol: symbol) {
+            Divider()
+            HStack(spacing: 8) {
                 if let used, let total {
-                    Text(Double(used) / Double(total), format: .percent.precision(.fractionLength(0)))
-                        .font(.system(size: 19, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(color)
-                        .fixedSize()
+                    let ratio = Double(used) / Double(total)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(ratio, format: .percent.precision(.fractionLength(0)))
+                            .font(.system(size: 26, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(color)
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                        Text(bytes(used) + " / " + bytes(total))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.72)
+                    }
+                    Spacer(minLength: 0)
+                    CapacityDial(fraction: ratio, color: color, track: palette.border)
+                        .frame(width: 62, height: 62)
+                        .accessibilityHidden(true)
                 } else {
-                    Text("Нет данных").font(.caption).foregroundStyle(palette.secondary)
+                    Text("Нет данных").font(.callout).foregroundStyle(palette.secondary)
+                    Spacer()
                 }
             }
-            if let used, let total {
-                Text(bytes(used) + " / " + bytes(total))
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(palette.secondary)
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                SegmentedCapacity(fraction: Double(used) / Double(total), fill: color, track: palette.border)
-                    .frame(height: 7)
-                    .accessibilityHidden(true)
-            }
+            .frame(height: 68)
+            .accessibilityElement(children: .combine)
         }
-        .accessibilityElement(children: .combine)
     }
 
-    private func panel<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func panel<Content: View>(_ title: String, symbol: String? = nil, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Group {
+                if let symbol { Label(title, systemImage: symbol) } else { Text(title) }
+            }
+            .font(.system(size: symbol == nil ? 17 : 14, weight: .semibold))
+            .accessibilityAddTraits(.isHeader)
             content()
         }
         .padding(14)
@@ -416,26 +416,34 @@ struct ServerWorkspaceView: View {
     }
 }
 
-private struct SegmentedCapacity: View {
+private struct CapacityDial: View {
     let fraction: Double
-    let fill: Color
+    let color: Color
     let track: Color
 
     var body: some View {
         Canvas { context, size in
-            let segments = 22
-            let gap = min(3, size.width / 90)
-            let width = (size.width - gap * Double(segments - 1)) / Double(segments)
-            guard width > 0 else { return }
-            let active = min(1, max(0, fraction)) * Double(segments)
-            for index in 0..<segments {
-                let rect = CGRect(x: Double(index) * (width + gap), y: 0, width: width, height: size.height)
-                let portion = min(1, max(0, active - Double(index)))
-                context.fill(Path(roundedRect: rect, cornerRadius: 1.2), with: .color(track))
-                if portion > 0 {
-                    let filled = CGRect(x: rect.minX, y: 0, width: width * portion, height: size.height)
-                    context.fill(Path(roundedRect: filled, cornerRadius: 1.2), with: .color(fill))
-                }
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            let radius = min(size.width, size.height) / 2 - 7
+            guard radius > 0 else { return }
+            let active = min(1, max(0, fraction))
+            for index in 0...12 {
+                let angle = (135 + Double(index) * 22.5) * .pi / 180
+                var tick = Path()
+                tick.move(to: CGPoint(x: center.x + (radius + 4) * cos(angle),
+                                      y: center.y + (radius + 4) * sin(angle)))
+                tick.addLine(to: CGPoint(x: center.x + (radius + 6) * cos(angle),
+                                         y: center.y + (radius + 6) * sin(angle)))
+                context.stroke(tick, with: .color(track), lineWidth: 1)
+            }
+            let style = StrokeStyle(lineWidth: 4, lineCap: .round)
+            let full = Path { $0.addArc(center: center, radius: radius, startAngle: .degrees(135),
+                                            endAngle: .degrees(405), clockwise: false) }
+            context.stroke(full, with: .color(track), style: style)
+            if active > 0 {
+                let filled = Path { $0.addArc(center: center, radius: radius, startAngle: .degrees(135),
+                                                  endAngle: .degrees(135 + 270 * active), clockwise: false) }
+                context.stroke(filled, with: .color(color), style: style)
             }
         }
     }
