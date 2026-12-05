@@ -32,15 +32,41 @@ struct DashboardColors {
     var error: Color { color(0xFFA99E, 0x922C26) }
     var accent: Color { color(0x375F8B, 0x315A89) }
     var water: Color { color(0x0A1524, 0xE0EAF3) }
+    var waterHighlight: Color { color(0x143351, 0xF1F7FC) }
     var land: Color { color(0x20354D, 0xBCD0DF) }
     var landLine: Color { color(0x6886A3, 0x536D84) }
-    var mapSelection: Color { color(0x365F88, 0x8FBBE1) }
+    var mapSelection: Color { color(0x2A608C, 0x88B6DF) }
+    var surfaceTop: Color { color(0x23374F, 0xFDFEFF) }
+    var surfaceBottom: Color { color(0x142133, 0xEFF4FA) }
+    var selectionTop: Color { color(0x294A70, 0xEDF5FF) }
+    var blueButton: Color { color(0x336BB2, 0x356BA9) }
 
     private func color(_ darkValue: UInt32, _ lightValue: UInt32) -> Color {
         let value = dark ? darkValue : lightValue
         return Color(red: Double(value >> 16) / 255,
                      green: Double((value >> 8) & 255) / 255,
                      blue: Double(value & 255) / 255)
+    }
+}
+
+struct DashboardPlate: View {
+    let colors: DashboardColors
+    var emphasized = false
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        let top = emphasized ? colors.selectionTop : colors.surfaceTop
+        let bottom = emphasized ? colors.selection : colors.surfaceBottom
+        let edge = emphasized ? colors.marker : colors.landLine
+        shape.fill(LinearGradient(colors: [top, bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+            .overlay {
+                shape.strokeBorder(LinearGradient(
+                    colors: [edge.opacity(contrast == .increased ? 1 : (emphasized ? 0.78 : 0.58)), colors.border],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ))
+            }
+            .allowsHitTesting(false)
     }
 }
 
@@ -81,10 +107,13 @@ struct DashboardActionStyle: ButtonStyle {
         let shape = RoundedRectangle(cornerRadius: 7)
         configuration.label
             .font(.caption.weight(.semibold))
-            .foregroundStyle(prominent ? colors.markerInk : colors.text)
+            .foregroundStyle(prominent ? Color.white : colors.text)
             .padding(.horizontal, 11)
             .frame(minHeight: 30)
-            .background(prominent ? colors.marker : colors.raised, in: shape)
+            .background(LinearGradient(
+                colors: prominent ? [colors.blueButton, colors.accent] : [colors.raised, colors.panel],
+                startPoint: .top, endPoint: .bottom
+            ), in: shape)
             .overlay(shape.strokeBorder(focused || contrast == .increased ? colors.marker : colors.border))
             .overlay(shape.fill(colors.text.opacity(configuration.isPressed ? 0.12 : 0)))
             .opacity(enabled ? 1 : 0.5)

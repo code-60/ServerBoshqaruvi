@@ -251,14 +251,18 @@ struct ServerWorkspaceView: View {
     private func loadReadout(_ load: [Double]) -> some View {
         panel("Средняя нагрузка", symbol: "waveform.path") {
             Divider()
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .center, spacing: 9) {
                 ForEach(Array(zip([1, 5, 15], load)), id: \.0) { minute, value in
+                    if minute != 1 {
+                        Rectangle().fill(palette.border).frame(width: 1, height: 47)
+                            .accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 6) {
                         Text("\(minute) мин")
                             .font(.caption).monospacedDigit()
                             .foregroundStyle(palette.secondary)
                         Text(value, format: .number.precision(.fractionLength(2)))
-                            .font(.system(size: minute == 1 ? 29 : 22, weight: .semibold, design: .monospaced))
+                            .font(.system(size: minute == 1 ? 34 : 24, weight: .semibold, design: .monospaced))
                             .foregroundStyle(minute == 1 ? palette.marker : palette.text)
                             .lineLimit(1).minimumScaleFactor(0.57)
                             .textSelection(.enabled)
@@ -267,66 +271,83 @@ struct ServerWorkspaceView: View {
                     .accessibilityElement(children: .combine)
                 }
             }
-            .frame(height: 68, alignment: .center)
+            .frame(height: 90, alignment: .center)
         }
     }
 
     private func capacity(_ title: String, symbol: String, used: Int64?, total: Int64?, color: Color) -> some View {
         panel(title, symbol: symbol) {
             Divider()
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if let used, let total {
                     let ratio = Double(used) / Double(total)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(ratio, format: .percent.precision(.fractionLength(0)))
-                            .font(.system(size: 26, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(color)
-                            .lineLimit(1).minimumScaleFactor(0.7)
-                        Text(bytes(used) + " / " + bytes(total))
-                            .font(.caption.monospacedDigit())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(bytes(used)).font(.system(size: 17, weight: .semibold, design: .monospaced))
+                            .lineLimit(1).minimumScaleFactor(0.74)
+                        Text("из " + bytes(total)).font(.caption.monospacedDigit())
                             .foregroundStyle(palette.secondary)
-                            .lineLimit(1).minimumScaleFactor(0.72)
+                            .lineLimit(1).minimumScaleFactor(0.76)
                     }
+                    .layoutPriority(1)
                     Spacer(minLength: 0)
-                    CapacityDial(fraction: ratio, color: color, track: palette.border)
-                        .frame(width: 62, height: 62)
-                        .accessibilityHidden(true)
+                    ZStack {
+                        CapacityDial(fraction: ratio, color: color, track: palette.border,
+                                     face: palette.panel)
+                            .accessibilityHidden(true)
+                        Text(ratio, format: .percent.precision(.fractionLength(0)))
+                            .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(color)
+                            .offset(y: 2)
+                    }
+                    .frame(width: 91, height: 87)
                 } else {
                     Text("Нет данных").font(.callout).foregroundStyle(palette.secondary)
                     Spacer()
                 }
             }
-            .frame(height: 68)
+            .frame(height: 90)
             .accessibilityElement(children: .combine)
         }
     }
 
     private func panel<Content: View>(_ title: String, symbol: String? = nil, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Group {
-                if let symbol { Label(title, systemImage: symbol) } else { Text(title) }
+            HStack(spacing: 7) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.marker)
+                        .frame(width: 23, height: 23)
+                        .background(palette.panel, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(palette.border))
+                        .accessibilityHidden(true)
+                }
+                Text(title).font(.system(size: symbol == nil ? 17 : 14, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
             }
-            .font(.system(size: symbol == nil ? 17 : 14, weight: .semibold))
-            .accessibilityAddTraits(.isHeader)
             content()
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.panel, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border).allowsHitTesting(false))
+        .background(DashboardPlate(colors: palette))
     }
 
     private func disks(_ overview: ServerOverview) -> some View {
         panel("Диски") {
             if overview.disks.isEmpty {
                 Text("Локальные файловые системы не обнаружены.").foregroundStyle(palette.secondary)
+            } else {
+                columns("Точка монтирования", "Занято / всего")
             }
             ForEach(overview.disks) { disk in
                 Divider()
                 HStack {
                     Label(disk.mount, systemImage: "internaldrive").font(.body.monospaced()).textSelection(.enabled)
+                        .lineLimit(1).truncationMode(.middle).help(disk.mount)
                     Spacer()
                     Text(bytes(disk.used) + " / " + bytes(disk.total)).monospacedDigit()
+                        .font(.callout)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                 }
                 .padding(.vertical, 2)
             }
@@ -335,20 +356,34 @@ struct ServerWorkspaceView: View {
 
     private func processes(_ overview: ServerOverview) -> some View {
         panel("Процессы") {
+            columns("Процесс", "Состояние")
             ForEach(ServerOverview.Service.allCases) { service in
                 let found = overview.services.contains(service)
                 Divider()
                 HStack {
                     Text(service.rawValue)
                     Spacer()
-                    Label(found ? "Обнаружен" : "Не найден", systemImage: found ? "checkmark.circle" : "minus.circle")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(found ? palette.success : palette.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 4)
-                        .background(found ? palette.selection : palette.raised, in: RoundedRectangle(cornerRadius: 5))
+                    HStack(spacing: 5) {
+                        Circle().fill(found ? palette.success : palette.secondary.opacity(0.64))
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                        Text(found ? "Обнаружен" : "Не найден")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(found ? palette.success : palette.secondary)
                 }
             }
         }
+    }
+
+    private func columns(_ name: String, _ value: String) -> some View {
+        HStack {
+            Text(name)
+            Spacer()
+            Text(value)
+        }
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(palette.secondary)
     }
 
     private func requestLeave() {
@@ -420,30 +455,38 @@ private struct CapacityDial: View {
     let fraction: Double
     let color: Color
     let track: Color
+    let face: Color
 
     var body: some View {
         Canvas { context, size in
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let radius = min(size.width, size.height) / 2 - 7
+            let radius = min(size.width, size.height) / 2 - 9
             guard radius > 0 else { return }
             let active = min(1, max(0, fraction))
-            for index in 0...12 {
-                let angle = (135 + Double(index) * 22.5) * .pi / 180
+            let disc = CGRect(x: center.x - radius + 6, y: center.y - radius + 6,
+                              width: 2 * radius - 12, height: 2 * radius - 12)
+            context.fill(Path(ellipseIn: disc), with: .color(face.opacity(0.64)))
+            for index in 0...20 {
+                let angle = (135 + Double(index) * 13.5) * .pi / 180
+                let major = index.isMultiple(of: 5)
                 var tick = Path()
+                let length: CGFloat = major ? 7 : 5.5
                 tick.move(to: CGPoint(x: center.x + (radius + 4) * cos(angle),
                                       y: center.y + (radius + 4) * sin(angle)))
-                tick.addLine(to: CGPoint(x: center.x + (radius + 6) * cos(angle),
-                                         y: center.y + (radius + 6) * sin(angle)))
-                context.stroke(tick, with: .color(track), lineWidth: 1)
+                tick.addLine(to: CGPoint(x: center.x + (radius + length) * cos(angle),
+                                         y: center.y + (radius + length) * sin(angle)))
+                context.stroke(tick, with: .color(major ? color.opacity(0.6) : track), lineWidth: major ? 1 : 0.7)
             }
-            let style = StrokeStyle(lineWidth: 4, lineCap: .round)
+            let style = StrokeStyle(lineWidth: 5, lineCap: .round)
             let full = Path { $0.addArc(center: center, radius: radius, startAngle: .degrees(135),
                                             endAngle: .degrees(405), clockwise: false) }
             context.stroke(full, with: .color(track), style: style)
             if active > 0 {
                 let filled = Path { $0.addArc(center: center, radius: radius, startAngle: .degrees(135),
                                                   endAngle: .degrees(135 + 270 * active), clockwise: false) }
-                context.stroke(filled, with: .color(color), style: style)
+                context.stroke(filled, with: .linearGradient(Gradient(colors: [color.opacity(0.56), color]),
+                    startPoint: CGPoint(x: 0, y: size.height),
+                    endPoint: CGPoint(x: size.width, y: 0)), style: style)
             }
         }
     }

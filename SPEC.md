@@ -1,12 +1,12 @@
 # Техническое задание ServerBoshqaruvi
 
-Ревизия от 6 декабря 2026 года. Текущая тестовая версия приложения — 0.4.2.
+Ревизия от 6 декабря 2026 года. Текущая тестовая версия приложения — 0.4.3.
 
 ## 1. Цель
 
 ServerBoshqaruvi — нативное приложение для владельца нескольких серверов. С одного Mac владелец добавляет свои серверы, находит нужный и выполняет согласованные операции администрирования. Ориентир по назначению — ispmanager. Состав операций определяется реальными задачами владельца.
 
-В версии 0.4.2 доступны Welcome, онбординг и локальный каталог с картой серверов. После входа по SSH под `root` по паролю рабочее окно показывает «Обзор» в режиме чтения и «Файлы» на том же SSH-сеансе. Проверки версий и ограничения описаны в [журнале](WORK_LOG.md). Объём следующих этапов уточняется по [плану](PLAN.md).
+В версии 0.4.3 доступны Welcome, онбординг и локальный каталог с рельефной картой серверов. После входа по SSH под `root` по паролю рабочее окно показывает «Обзор» в режиме чтения и «Файлы» на том же SSH-сеансе. Проверки версий и ограничения описаны в [журнале](WORK_LOG.md). Объём следующих этапов уточняется по [плану](PLAN.md).
 
 ## 2. Платформа и поставка
 
@@ -76,13 +76,13 @@ ServerBoshqaruvi — нативное приложение для владель
 
 ## 6. Техническая структура
 
-Компоновка, макеты и дизайн-система описаны в [ТЗ интерфейса macOS](docs/design/README.md). Компоновка реализована в DESIGN-03. Визуальные изменения версий 0.4.1 и 0.4.2 зафиксированы в DESIGN-04 и DESIGN-05.
+Компоновка, макеты и дизайн-система описаны в [ТЗ интерфейса macOS](docs/design/README.md). Компоновка реализована в DESIGN-03. Последующие визуальные изменения зафиксированы в DESIGN-04, DESIGN-05 и DESIGN-06.
 
 | Часть | Место в проекте |
 | --- | --- |
 | Точка входа и окно macOS | [ServerBoshqaruviApp.swift](ServerBoshqaruvi/ServerBoshqaruviApp.swift) |
 | Список, карточка, поиск и файловые диалоги | [CatalogView.swift](ServerBoshqaruvi/CatalogView.swift) |
-| Карта серверов | [WorldMapView.swift](ServerBoshqaruvi/WorldMapView.swift) и [локальные данные Natural Earth](ServerBoshqaruvi/WorldGeography.json) |
+| Карта серверов | [WorldMapView.swift](ServerBoshqaruvi/WorldMapView.swift), [границы Natural Earth](ServerBoshqaruvi/WorldGeography.json) и [слой рельефа](ServerBoshqaruvi/WorldRelief.jpg) |
 | Добавление и редактирование | [ServerEditor.swift](ServerBoshqaruvi/ServerEditor.swift) |
 | Модель, проверка, хранение и формат переноса | [ServerCatalog.swift](ServerBoshqaruvi/ServerCatalog.swift) |
 | SSH-соединение, проверка ключа и аутентификация | [SSHConnection.swift](ServerBoshqaruvi/SSHConnection.swift) |

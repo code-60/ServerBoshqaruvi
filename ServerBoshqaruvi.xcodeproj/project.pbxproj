@@ -22,6 +22,7 @@
 		2487708A1D4B409EA1156D0E = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1D; };
 		2487708A1D4B409EA1156D0F = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1E; };
 		2487708A1D4B409EA1156D10 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1F; };
+		2487708A1D4B409EA1156D80 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D81; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -40,6 +41,7 @@
 		2487708A1D4B409EA1156D1D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerFilesView.swift; sourceTree = "<group>"; };
 		2487708A1D4B409EA1156D1E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorldMapView.swift; sourceTree = "<group>"; };
 		2487708A1D4B409EA1156D1F = {isa = PBXFileReference; lastKnownFileType = text.json; path = WorldGeography.json; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D81 = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = WorldRelief.jpg; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -74,6 +76,7 @@
 				2487708A1D4B409EA1156D1D,
 				2487708A1D4B409EA1156D1E,
 				2487708A1D4B409EA1156D1F,
+				2487708A1D4B409EA1156D81,
 			);
 			path = ServerBoshqaruvi;
 			sourceTree = "<group>";
@@ -126,7 +129,7 @@
 		2487708A1D4B409EA1156D33 = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (2487708A1D4B409EA1156D05, 2487708A1D4B409EA1156D10);
+			files = (2487708A1D4B409EA1156D05, 2487708A1D4B409EA1156D10, 2487708A1D4B409EA1156D80);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
@@ -160,11 +163,11 @@
 				CODE_SIGN_ENTITLEMENTS = ServerBoshqaruvi/ServerBoshqaruvi.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				MARKETING_VERSION = 0.4.2;
+				MARKETING_VERSION = 0.4.3;
 				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
@@ -178,11 +181,11 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				MARKETING_VERSION = 0.4.2;
+				MARKETING_VERSION = 0.4.3;
 				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};

@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 
 struct WorldGeography {
@@ -122,6 +123,10 @@ struct WorldMapView: View {
                 ForEach(markers) { marker in
                     mapMarker(marker)
                         .position(marker.position)
+                    if markers.count <= 6, marker.pins.count == 1,
+                       let pin = marker.pins.first, pin.id != selection {
+                        placeLabel(pin, at: marker.position, in: size)
+                    }
                 }
                 if let marker = markers.first(where: { marker in marker.pins.contains { $0.id == selection } }),
                    let pin = marker.pins.first(where: { $0.id == selection }) {
@@ -182,25 +187,47 @@ struct WorldMapView: View {
             let grid = Self.graticule.applying(transform)
             let highlight = region?.applying(transform)
             let outlineOpacity = contrast == .increased ? 0.85 : 0.55
-            let start = CGPoint(x: size.width * 0.82, y: 0)
-            let end = CGPoint(x: size.width * 0.22, y: size.height)
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
-                Gradient(colors: [palette.water, palette.panel]), startPoint: start, endPoint: end
+            let start = CGPoint(x: size.width * 0.2, y: 0)
+            let end = CGPoint(x: size.width * 0.78, y: size.height)
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .radialGradient(
+                Gradient(colors: [palette.waterHighlight, palette.water]),
+                center: CGPoint(x: size.width * 0.4, y: size.height * 0.23),
+                startRadius: 0, endRadius: max(size.width, size.height)
             ))
-            context.stroke(grid, with: .color(palette.landLine.opacity(0.25)),
-                           style: StrokeStyle(lineWidth: 0.6, dash: [2, 5]))
             context.fill(land, with: .linearGradient(
-                Gradient(colors: [palette.land, palette.land.opacity(0.64)]), startPoint: start, endPoint: end
+                Gradient(colors: [palette.land, palette.land.opacity(0.74)]), startPoint: start, endPoint: end
             ), style: FillStyle(eoFill: true))
             if let highlight {
-                context.fill(highlight, with: .color(palette.mapSelection), style: FillStyle(eoFill: true))
+                context.fill(highlight, with: .linearGradient(
+                    Gradient(colors: [palette.mapSelection, palette.mapSelection.opacity(0.74)]),
+                    startPoint: CGPoint(x: highlight.boundingRect.midX, y: highlight.boundingRect.minY),
+                    endPoint: CGPoint(x: highlight.boundingRect.midX, y: highlight.boundingRect.maxY)
+                ), style: FillStyle(eoFill: true))
             }
+            if let relief = Self.relief {
+                var shaded = context
+                shaded.clip(to: land, style: FillStyle(eoFill: true))
+                shaded.blendMode = .softLight
+                shaded.opacity = contrast == .increased ? 0.44 : (scheme == .dark ? 0.95 : 0.68)
+                shaded.draw(relief, in: CGRect(x: -180, y: -180, width: 360, height: 360).applying(transform))
+            }
+            context.stroke(grid, with: .color(palette.landLine.opacity(0.23)),
+                           style: StrokeStyle(lineWidth: 0.6, dash: [2, 5]))
             context.stroke(land, with: .color(palette.landLine.opacity(outlineOpacity)), lineWidth: 0.65)
             if let highlight {
-                context.stroke(highlight, with: .color(palette.marker.opacity(0.85)), lineWidth: 1)
+                context.stroke(highlight, with: .color(palette.marker.opacity(0.18)), lineWidth: 4)
+                context.stroke(highlight, with: .color(palette.marker.opacity(0.94)), lineWidth: 1)
             }
         }
     }
+
+    private static let relief: Image? = {
+        guard let url = Bundle.main.url(forResource: "WorldRelief", withExtension: "jpg"),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        return Image(decorative: image, scale: 1)
+    }()
 
     private static let graticule = Path { path in
         for longitude in stride(from: -180.0, through: 180, by: 15) {
@@ -236,12 +263,26 @@ struct WorldMapView: View {
             .lineLimit(1)
             .padding(.horizontal, 9).padding(.vertical, 6)
             .frame(width: width, alignment: .leading)
-            .background(palette.panel, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.marker.opacity(0.8)))
+            .background(DashboardPlate(colors: palette, emphasized: true))
             .position(x: x, y: y)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func placeLabel(_ pin: Pin, at point: CGPoint, in size: CGSize) -> some View {
+        let name = pin.server.location.map { $0.city ?? $0.countryName } ?? pin.server.name
+        let width = min(140, max(62, Double(name.count) * 5.8 + 12))
+        let direction: CGFloat = point.x + width + 27 < size.width ? 1 : -1
+        let x = min(max(point.x + direction * (width / 2 + 12), width / 2 + 6), size.width - width / 2 - 6)
+        return Text(name).font(.caption2.weight(.medium)).lineLimit(1)
+            .foregroundStyle(palette.text)
+            .frame(width: width, height: 18)
+            .background(palette.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(palette.border.opacity(0.8)))
+            .position(x: x, y: point.y)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private func mapMarker(_ marker: Marker) -> some View {
@@ -277,6 +318,7 @@ struct WorldMapView: View {
     private func markerLabel(count: Int, selected: Bool) -> some View {
         ZStack {
             if selected {
+                Circle().fill(palette.marker.opacity(0.16)).frame(width: 27, height: 27)
                 Circle().stroke(palette.marker.opacity(0.46), lineWidth: 1)
                     .frame(width: 31, height: 30)
             }
@@ -338,7 +380,7 @@ struct WorldMapView: View {
         let west = horizontal.min() ?? first.x
         let east = horizontal.max() ?? first.x
         center = CGPoint(x: (east + west) / 2, y: (top + bottom) / 2)
-        let scale = min((size.width - 92) / max(38, east - west), (size.height - 92) / max(36, bottom - top))
+        let scale = min((size.width - 126) / max(38, east - west), (size.height - 112) / max(36, bottom - top))
         zoom = min(6, max(1, scale / baseScale(size)))
     }
 

@@ -193,6 +193,8 @@ struct CatalogView: View {
                     Text(visibleServers.count, format: .number)
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(palette.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(palette.raised, in: RoundedRectangle(cornerRadius: 5))
                         .accessibilityLabel("Серверов в списке: " + String(visibleServers.count))
                 }
             }
@@ -214,7 +216,7 @@ struct CatalogView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 4) {
+                        LazyVStack(spacing: 9) {
                             ForEach(visibleServers) { server in
                                 serverCard(server).id(server.id)
                             }
@@ -249,16 +251,20 @@ struct CatalogView: View {
                     Image(systemName: "server.rack")
                         .font(.callout.weight(.medium))
                         .foregroundStyle(isSelected ? palette.marker : palette.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(isSelected ? palette.panel : palette.raised,
-                                    in: RoundedRectangle(cornerRadius: 6))
+                        .frame(width: 31, height: 31)
+                        .background(LinearGradient(colors: [palette.raised, palette.panel],
+                                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                                    in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(isSelected ? palette.marker.opacity(0.42) : palette.border))
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(server.name)
                             .font(.system(size: 14, weight: .semibold))
                             .lineLimit(2)
-                        Text(server.location?.label ?? "Место не указано")
-                            .font(.caption)
+                        Label(server.location?.label ?? "Место не указано",
+                              systemImage: server.location == nil ? "mappin.slash" : "mappin")
+                            .font(.caption2)
                             .foregroundStyle(palette.secondary)
                             .lineLimit(2)
                         Text(address)
@@ -285,25 +291,24 @@ struct CatalogView: View {
                 selection = server.id
                 login = server
             } label: {
-                Text("Войти")
+                HStack(spacing: 4) {
+                    Text("Войти")
+                    Image(systemName: "arrow.right").font(.system(size: 8, weight: .semibold))
+                        .accessibilityHidden(true)
+                }
             }
             .buttonStyle(DashboardActionStyle(colors: palette, prominent: isSelected))
             .fixedSize()
             .accessibilityLabel("Войти, " + server.name)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 11)
-        .background(isSelected ? palette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(alignment: .bottom) {
-            if !isSelected {
-                Rectangle().fill(palette.border).frame(height: 1).padding(.horizontal, 8)
-                    .allowsHitTesting(false)
-            }
-        }
-        .overlay {
+        .padding(.horizontal, 10)
+        .padding(.vertical, 12)
+        .background(DashboardPlate(colors: palette, emphasized: isSelected))
+        .overlay(alignment: .leading) {
             if isSelected {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(palette.marker.opacity(contrast == .increased ? 1 : 0.48))
+                Capsule().fill(palette.marker.opacity(contrast == .increased ? 1 : 0.8))
+                    .frame(width: 2)
+                    .padding(.vertical, 9)
                     .allowsHitTesting(false)
             }
         }
