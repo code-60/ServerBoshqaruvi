@@ -1,0 +1,621 @@
+"""One request per SSH channel. Ubuntu 24.04, standard library only."""
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import uuid
+
+ENABLED = Path("/etc/nginx/sites-enabled")
+WEB = Path("/var/www")
+CERTS = Path("/etc/letsencrypt/live")
+BACKUPS = Path("/var/backups/serverboshqaruvi")
+SERVICES = ("nginx", "apache2", "mysql", "mariadb", "redis-server", "certbot.timer")
+DOMAIN = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+SYSTEM_DATABASES = {"mysql", "information_schema", "performance_schema", "sys"}
+SYSTEMD = Path("/run/systemd/system").is_dir()
+
+
+class Problem(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Problem(message)
+
+
+def run(args, *, text=None, timeout=25, check=True, stdin=None, stdout=subprocess.PIPE):
+    try:
+        result = subprocess.run(args, input=text, text=True, errors="replace",
+                                stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, timeout=timeout)
+    except FileNotFoundError:
+        raise Problem(f"На сервере отсутствует {args[0]}.")
+    except subprocess.TimeoutExpired:
+        raise Problem(f"{args[0]} не завершился вовремя. Обновите данные перед повтором.")
+    if check and result.returncode:
+        # Command output can contain configuration, certificate or database secrets.
+        raise Problem(f"Ошибка {args[0]} (код {result.returncode}). Проверьте настройки и журнал службы.")
+    return result
+
+
+def service_names():
+    names = list(SERVICES)
+    for path in Path("/etc/init.d").glob("php*-fpm"):
+        if re.fullmatch(r"php\d+\.\d+-fpm", path.name):
+            names.append(path.name)
+    return names
+
+
+def service_status(name):
+    if SYSTEMD:
+        result = run(["systemctl", "show", "-p", "LoadState,ActiveState", name], check=False)
+        props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if props.get("LoadState") in (None, "not-found"):
+            return None
+        return props.get("ActiveState", "unknown")
+    if (Path("/etc/init.d") / name).is_file():
+        result = run(["service", name, "status"], check=False)
+        return {0: "active", 3: "inactive"}.get(result.returncode, "unknown")
+    return None
+
+
+def services():
+    items = []
+    for name in service_names():
+        state = service_status(name)
+        if state:
+            items.append(dict(name=name, state=state))
+    return dict(services=items, journal=SYSTEMD and bool(shutil.which("journalctl")))
+
+
+def control(name, action):
+    require(name in service_names() and service_status(name), "Служба не найдена.")
+    require(action in ("start", "stop", "restart", "reload"), "Недопустимое действие.")
+    if action != "stop" and name in ("nginx", "apache2"):
+        run(["nginx", "-t"] if name == "nginx" else ["apache2ctl", "configtest"])
+    args = ["systemctl", action, name] if SYSTEMD else ["service", name, action]
+    run(args, timeout=100)
+    return dict(message=f"{name} · команда выполнена.")
+
+
+def journal(name):
+    require(name in service_names() and SYSTEMD, "Журнал systemd недоступен.")
+    output = run(["journalctl", "--no-pager", "-q", "-u", name, "-n", "80", "-o", "short-iso"]).stdout
+    return dict(detail=output[-36000:] or "Записей нет.")
+
+
+def php_modes():
+    return sorted(path.name[3:-9] for path in Path("/run/php").glob("php*-fpm.sock")
+                  if re.fullmatch(r"php\d+\.\d+-fpm\.sock", path.name) and path.is_socket())
+
+
+def config_path(domain):
+    return ENABLED / f"sb-{domain}.conf"
+
+
+def document_root(domain):
+    return WEB / ("sb-" + domain) / "public"
+
+
+def atomic_write(path, body):
+    # The staging file must be outside the sites-enabled wildcard.
+    with tempfile.NamedTemporaryFile(dir=path.parent.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+        try:
+            tmp.write(body)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def nginx_config(domain, mode, active, certificate):
+    root = document_root(domain)
+    options = json.dumps([domain, mode, active, certificate], separators=(",", ":"))
+    common = f"""    server_name {domain};
+    root {root};
+    location ~ ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$ {{ try_files $uri =404; }}
+"""
+    if not active:
+        locations = "    location / { return 503; }\n"
+    else:
+        index = "index.php index.html" if mode else "index.html"
+        locations = f"    index {index};\n" + """\
+    location ~ /\\. { deny all; }
+    location / { try_files $uri $uri/ =404; }
+"""
+        if mode:
+            locations += f"""    location ~ \\.php$ {{
+        try_files $uri =404;
+        include fastcgi.conf;
+        fastcgi_pass unix:/run/php/php{mode}-fpm.sock;
+    }}
+"""
+        locations += "    location ~* \\.php { return 404; }\n"
+    content = f"# ServerBoshqaruvi {options}\nserver {{\n    listen 80;\n" + common
+    if certificate:
+        content += f"""    location / {{ return 301 https://{domain}$request_uri; }}
+}}
+server {{
+    listen 443 ssl;
+    ssl_certificate {CERTS}/{certificate}/fullchain.pem;
+    ssl_certificate_key {CERTS}/{certificate}/privkey.pem;
+""" + common
+    return (content + locations + "}\n").encode()
+
+
+def managed_config(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16000:
+        return None
+    content = path.read_bytes()
+    if not content.startswith(b"# ServerBoshqaruvi "):
+        return None
+    try:
+        domain, mode, active, cert = json.loads(content.split(b"\n", 1)[0].split(b" ", 2)[2])
+        if not (DOMAIN.fullmatch(domain) and config_path(domain) == path
+                and re.fullmatch(r"(\d+\.\d+)?", mode) and type(active) is bool
+                and re.fullmatch(r"[a-zA-Z0-9._-]*", cert) and cert not in (".", "..")):
+            return None
+        if content != nginx_config(domain, mode, active, cert):
+            return None
+        return dict(name=domain, path=str(document_root(domain)), engine="Nginx",
+                    mode=mode, active=active, certificate=cert, managed=True)
+    except (ValueError, TypeError, IndexError):
+        return None
+
+
+def virtual_hosts():
+    hosts = []
+    for folder, mask, engine in ((ENABLED, "*", "Nginx"), (Path("/etc/nginx/conf.d"), "*.conf", "Nginx"),
+                                 (Path("/etc/apache2/sites-enabled"), "*.conf", "Apache")):
+        for path in sorted(folder.glob(mask)):
+            if not path.is_file() or path.stat().st_size > 2_000_000:
+                continue
+            managed = managed_config(path)
+            if managed:
+                hosts.append(managed)
+                continue
+            raw = re.sub(r"(?m)#.*$", "", path.read_text(errors="replace"))
+            if engine == "Nginx":
+                sections = re.split(r"(?m)^\s*server\s*\{", raw)
+                names = r"(?m)^\s*server_name\s+([^;{}]+);"
+                root = r"(?m)^\s*root\s+([^;{}]+);"
+            else:
+                sections = re.split(r"(?i)<VirtualHost\b[^>]*>", raw)
+                names = r"(?im)^\s*Server(?:Name|Alias)[ \t]+(.+)$"
+                root = r"(?im)^\s*DocumentRoot[ \t]+(.+)$"
+            for section in sections:
+                match = re.search(root, section)
+                directory = match.group(1).strip().strip('"') if match else ""
+                for group in re.findall(names, section):
+                    for item in group.split():
+                        name = item.strip('"').lower()
+                        if DOMAIN.fullmatch(name):
+                            hosts.append(dict(name=name, path=directory if directory.startswith("/") else "",
+                                              engine=engine, managed=False, mode="", active=True, certificate=""))
+    unique = {(x["name"], x["engine"], x["path"], x["managed"]): x for x in hosts}
+    return sorted(unique.values(), key=lambda x: x["name"])
+
+
+def check_web_stack():
+    require(ENABLED.is_dir() and shutil.which("nginx"), "Требуется Nginx с каталогом /etc/nginx/sites-enabled.")
+    require(not any(Path(p).exists() for p in ("/usr/local/mgr5/sbin/mgrctl", "/usr/local/psa",
+            "/usr/local/hestia", "/usr/local/cpanel", "/usr/local/vesta")),
+            "Конфигурацией управляет другая панель. Измените сайт через неё.")
+    require(WEB.resolve() == WEB and ENABLED.resolve() == ENABLED, "Проверка путей конфигурации не пройдена.")
+
+
+def site_inventory():
+    warning = ""
+    try:
+        check_web_stack()
+    except Problem as error:
+        warning = str(error)
+    return dict(sites=virtual_hosts(), modes=php_modes(), warning=warning)
+
+
+def managed_site(domain):
+    require(DOMAIN.fullmatch(domain), "Нужен домен без протокола, пути и порта.")
+    site = managed_config(config_path(domain))
+    require(site, "Конфигурация внешняя или изменилась. Обновите список сайтов.")
+    root = document_root(domain)
+    require(root.is_dir() and root.resolve() == root, "Каталог сайта недоступен или заменён ссылкой.")
+    return site
+
+
+def nginx_dump():
+    result = run(["nginx", "-T"], check=False)
+    require(result.returncode == 0, "Проверка Nginx не прошла. Проверьте синтаксис конфигурации.")
+    require("conflicting server name" not in result.stderr, "Nginx обнаружил конфликт доменных имён.")
+    return result.stdout
+
+
+def apply_site(site, create=False):
+    check_web_stack()
+    name = site["name"]
+    path = config_path(name)
+    previous = None
+    current = nginx_dump()
+    if create:
+        hosts = {item["name"] for item in virtual_hosts()}
+        for group in re.findall(r"(?m)^\s*server_name\s+([^;{}]+);", current):
+            hosts.update(item.strip('"').lower() for item in group.split())
+        require(name not in hosts and not os.path.lexists(path), "Домен или файл конфигурации уже используется.")
+    else:
+        require(managed_config(path), "Файл изменился вне приложения.")
+        previous = path.read_bytes()
+    body = nginx_config(name, site["mode"], site["active"], site["certificate"])
+    directory = document_root(name).parent
+    created = False
+    try:
+        if create:
+            WEB.mkdir(mode=0o755, exist_ok=True)
+            require(not os.path.lexists(directory), "Каталог домена уже существует.")
+            directory.mkdir(mode=0o755)
+            created = True
+            root = document_root(name)
+            root.mkdir(mode=0o755)
+            (root / "index.html").write_text(f"<!doctype html><meta charset=utf-8><title>{name}</title><h1>{name}</h1>\n")
+        atomic_write(path, body)
+        require(f"# configuration file {path}:" in nginx_dump(), "Nginx не подключает этот файл сайта.")
+        control("nginx", "reload")
+    except Exception as error:
+        if path.is_file() and path.read_bytes() == body:
+            if previous is None:
+                path.unlink()
+            else:
+                atomic_write(path, previous)
+            try:
+                control("nginx", "reload")
+            except Problem:
+                raise Problem("Конфигурация возвращена. Проверьте службу Nginx и перечитайте её настройки.")
+        if created:
+            root = document_root(name)
+            if (root / "index.html").is_file():
+                (root / "index.html").unlink()
+            if root.is_dir():
+                root.rmdir()
+            directory.rmdir()
+        raise error
+    return dict(message=f"Конфигурация {name} применена.")
+
+
+def configure_site(request):
+    name = request["name"].lower()
+    require(DOMAIN.fullmatch(name), "Укажите полное доменное имя латиницей, без протокола и пути.")
+    mode = request.get("mode", "")
+    require(not mode or mode in php_modes(), "Выбранный сокет PHP-FPM недоступен.")
+    create = request["action"] == "createSite"
+    if create:
+        site = dict(name=name, mode=mode, active=True, certificate="")
+    else:
+        site = managed_site(name)
+        site.update(mode=mode, active=request["active"])
+        require(type(site["active"]) is bool, "Неизвестный режим сайта.")
+    return apply_site(site, create)
+
+
+def available_certificates():
+    result = []
+    for folder in sorted(CERTS.glob("*")):
+        if (not folder.is_dir() or folder.is_symlink()
+                or not re.fullmatch(r"[A-Za-z0-9._-]+", folder.name)):
+            continue
+        cert = folder / "fullchain.pem"
+        key = folder / "privkey.pem"
+        if not cert.is_file() or not key.is_file():
+            continue
+        info = run(["openssl", "x509", "-in", str(cert), "-noout", "-enddate", "-ext",
+                    "subjectAltName"], check=False)
+        if info.returncode:
+            continue
+        match = re.search(r"notAfter=(.+)", info.stdout)
+        if not match:
+            continue
+        result.append(dict(name=folder.name, expires=ssl.cert_time_to_seconds(match.group(1)),
+                           domains=re.findall(r"DNS:([^,\s]+)", info.stdout)))
+    return result
+
+
+def update_tls(request):
+    check_web_stack()
+    name = request["name"]
+    site = managed_site(name)
+    action = request["action"]
+    if action == "detach":
+        require(site["certificate"], "Сайт уже работает по HTTP.")
+        site["certificate"] = ""
+        return apply_site(site)
+    cert = request.get("certificate", "")
+    if action == "issue":
+        mail = request["email"]
+        require(re.fullmatch(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", mail)
+                and len(mail) <= 254, "Проверьте адрес электронной почты.")
+        require(request.get("terms") is True, "Требуется согласие с условиями Let's Encrypt.")
+        require(not site["certificate"] and not os.path.lexists(CERTS / name)
+                and not (CERTS.parent / "renewal" / (name + ".conf")).exists(),
+                "Сертификат уже существует. Используйте подключение или продление.")
+        run(["certbot", "certonly", "--non-interactive", "--webroot", "-w", site["path"],
+             "-d", name, "--cert-name", name, "--email", mail, "--agree-tos",
+             "--server", "https://acme-v02.api.letsencrypt.org/directory"], timeout=240)
+        cert = name
+    elif action == "renew":
+        cert = site["certificate"]
+        require(cert and cert == name, "Для общего сертификата используйте его исходный способ продления.")
+        run(["certbot", "renew", "--non-interactive", "--cert-name", cert], timeout=240)
+    require(cert in [item["name"] for item in available_certificates()], "Сертификат или закрытый ключ недоступен.")
+    file = str(CERTS / cert / "fullchain.pem")
+    run(["openssl", "x509", "-in", file, "-checkend", "0", "-noout"])
+    match = run(["openssl", "x509", "-in", file, "-checkhost", name, "-noout"]).stdout
+    require("does match certificate" in match, "Сертификат не подходит для выбранного домена.")
+    site["certificate"] = cert
+    result = apply_site(site)
+    if action == "renew":
+        return dict(message="Certbot проверил срок и выполнил продление при необходимости. Nginx перечитал сертификат.")
+    return result
+
+
+def identifier(name):
+    require(re.fullmatch(r"[A-Za-z0-9_]{1,64}", name) and name.lower() not in SYSTEM_DATABASES,
+            "Имя базы должно содержать от 1 до 64 латинских букв, цифр или знаков подчёркивания.")
+    return chr(96) + name + chr(96)
+
+
+def sql(statement):
+    proc = run(["mysql", "--protocol=socket", "--batch", "--skip-column-names", "--connect-timeout=6"],
+               text=statement + ";\n", check=False)
+    if proc.returncode:
+        reasons = {"1045": "MySQL отклонил вход через локальный сокет.", "1698": "Нет доступа root к сокету MySQL.",
+                   "2002": "Нет соединения с локальным MySQL.", "1007": "Такая база уже существует.",
+                   "1396": "Пользователь уже существует или операция запрещена.",
+                   "1819": "Пароль не соответствует правилам MySQL.", "1049": "База больше не существует."}
+        code = re.search(r"ERROR (\d+)", proc.stderr)
+        raise Problem(reasons.get(code.group(1) if code else "", "MySQL отклонил запрос. Проверьте доступ через сокет и права."))
+    return proc.stdout.splitlines()
+
+
+def databases():
+    output = sql("""SELECT s.SCHEMA_NAME, COUNT(t.TABLE_NAME), COALESCE(SUM(t.DATA_LENGTH+t.INDEX_LENGTH),0)
+                    FROM information_schema.SCHEMATA s LEFT JOIN information_schema.TABLES t
+                    ON s.SCHEMA_NAME=t.TABLE_SCHEMA GROUP BY s.SCHEMA_NAME ORDER BY s.SCHEMA_NAME""")
+    items = []
+    for row in output:
+        name, count, size = row.split("\t")
+        if name.lower() not in SYSTEM_DATABASES:
+            items.append(dict(name=name, count=int(count), size=int(size)))
+    return dict(databases=items)
+
+
+def existing_database(name):
+    quoted = identifier(name)
+    sql(f"USE {quoted}")
+    return quoted
+
+
+def database_details(name):
+    tables = sql("SHOW FULL TABLES FROM " + existing_database(name))
+    access = sql("SELECT DISTINCT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES "
+                 f"WHERE REPLACE(TABLE_SCHEMA, CHAR(92), '')='{name}'")
+    return dict(detail="Прямые права на базу\n" + ("\n".join(access) or "Нет отдельных назначений")
+                + "\n\nТаблицы и представления\n" + ("\n".join(tables) or "База пуста"))
+
+
+def grant_access(request):
+    name = request["name"]
+    existing_database(name)
+    user = request["user"]
+    password = request["password"]
+    require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", user) and user.lower() != "root",
+            "Начните имя пользователя с буквы. Допустимы латиница, цифры и _ до 32 символов.")
+    require(12 <= len(password) <= 128 and all(33 <= ord(c) <= 126 and c not in "'\\" for c in password),
+            "Нужно 12–128 печатных ASCII-символов без пробелов, одинарной кавычки и обратной косой черты.")
+    partial = sql("SHOW VARIABLES LIKE 'partial_revokes'")
+    scope = identifier(name)
+    if not partial or not partial[0].endswith("\tON"):
+        scope = scope.replace("_", "\\_")
+    account = f"'{user}'@'localhost'"
+    sql(f"CREATE USER {account} IDENTIFIED BY '{password}'")
+    try:
+        sql(f"GRANT ALL PRIVILEGES ON {scope}.* TO {account}")
+    except Problem:
+        try:
+            sql(f"DROP USER {account}")
+        except Problem:
+            raise Problem(f"Права не назначены. Проверьте созданную учётную запись {account}.")
+        raise
+    return dict(message=f"{user}@localhost получил доступ к базе {name}.")
+
+
+def create_database(name):
+    sql("CREATE DATABASE " + identifier(name) + " CHARACTER SET utf8mb4")
+    return dict(message=f"База {name} создана.")
+
+
+def backup_store():
+    require(BACKUPS.resolve() == BACKUPS, "Каталог копий заменён ссылкой.")
+    BACKUPS.mkdir(mode=0o700, exist_ok=True)
+    stat = BACKUPS.stat()
+    require(stat.st_uid == 0 and stat.st_mode & 0o077 == 0, "Каталог копий должен принадлежать root с правами 0700.")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def backup_list():
+    if not BACKUPS.exists():
+        return dict(backups=[])
+    backup_store()
+    items = []
+    for folder in sorted(BACKUPS.iterdir(), reverse=True):
+        if not re.fullmatch(r"\d{8}-\d{6}-[a-f0-9]{12}", folder.name) or folder.is_symlink():
+            continue
+        try:
+            content = read_manifest(folder)
+            items.append(dict(name=folder.name, path=str(folder), kind=content["kind"],
+                              source=content["source"], size=(folder / content["file"]).stat().st_size))
+        except (OSError, ValueError, KeyError, Problem):
+            continue
+    return dict(backups=items)
+
+
+def read_manifest(folder):
+    require(folder.is_dir() and not folder.is_symlink(), "Папка копии недоступна.")
+    meta = folder / "manifest.json"
+    require(not meta.is_symlink() and meta.stat().st_size < 4096, "Метаданные копии повреждены.")
+    content = json.loads(meta.read_text())
+    require(content["kind"] in ("site", "database") and content["file"] ==
+            ("site.tar.gz" if content["kind"] == "site" else "database.sql"), "Ошибка формата копии.")
+    path = folder / content["file"]
+    require(path.is_file() and not path.is_symlink(), "Архив подменён или отсутствует.")
+    return content
+
+
+def site_source(name, requested):
+    if not requested:
+        return managed_site(name)["path"]
+    root = Path(requested)
+    require(root.is_absolute() and root.resolve() == root and root.is_dir()
+            and any(parent in root.parents for parent in (WEB, Path("/srv/www"))),
+            "Для копии нужен каталог сайта внутри /var/www или /srv/www без символических ссылок.")
+    require(any(item["name"] == name and item["path"] == requested for item in virtual_hosts()),
+            "Путь сайта изменился. Обновите список и проверьте каталог.")
+    return requested
+
+
+def create_backup(kind, name, requested):
+    backup_store()
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    target = BACKUPS / (stamp + "-" + uuid.uuid4().hex[:12])
+    staging = Path(tempfile.mkdtemp(dir=BACKUPS))
+    try:
+        if kind == "site":
+            source = site_source(name, requested)
+            archive = staging / "site.tar.gz"
+            run(["tar", "--one-file-system", "-czf", str(archive), "-C", source, "."], timeout=850)
+        elif kind == "database":
+            existing_database(name)
+            archive = staging / "database.sql"
+            with archive.open("xb") as stream:
+                run(["mysqldump", "--protocol=socket", "--single-transaction", "--quick",
+                     "--no-tablespaces", "--hex-blob", "--skip-triggers", "--set-gtid-purged=OFF",
+                     name], stdout=stream, timeout=850)
+        else:
+            raise Problem("Неизвестный тип копии.")
+        archive.chmod(0o600)
+        metadata = dict(kind=kind, source=name, file=archive.name, digest=digest(archive))
+        (staging / "manifest.json").write_text(json.dumps(metadata))
+        staging.rename(target)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+    return dict(message=f"Создана копия {name} · {target.name}")
+
+
+def restore_backup(request):
+    backup_store()
+    key = request["name"]
+    require(re.fullmatch(r"\d{8}-\d{6}-[a-f0-9]{12}", key), "Неизвестная копия.")
+    folder = BACKUPS / key
+    meta = read_manifest(folder)
+    path = folder / meta["file"]
+    require(digest(path) == meta["digest"], "Контрольная сумма не совпала. Восстановление остановлено.")
+    if request["action"] == "verify":
+        return dict(message="SHA-256 совпадает с контрольной суммой при создании.")
+    if meta["kind"] == "site":
+        dest = Path(tempfile.mkdtemp(prefix="restore-", dir=BACKUPS))
+        try:
+            with tarfile.open(path, "r:gz") as archive:
+                require(hasattr(tarfile, "data_filter"), "Для безопасной распаковки обновите Python 3.")
+                archive.extractall(dest, filter="data")
+        except Exception:
+            shutil.rmtree(dest)
+            raise Problem("Не удалось безопасно распаковать архив сайта.")
+        return dict(message=f"Копия распакована в {dest}", folder=str(dest))
+    name = request["target"]
+    create_database(name)
+    try:
+        with path.open("rb") as stream:
+            run(["mysql", "--protocol=socket", "--binary-mode", "--database", name],
+                stdin=stream, timeout=850)
+    except Problem:
+        # Never overwrite or drop a database that could now contain unrelated writes.
+        raise Problem(f"Импорт прерван. Новая база {name} может содержать часть данных. Проверьте её перед повтором.")
+    return dict(message=f"Дамп восстановлен в новую базу {name}.")
+
+
+def handle(req):
+    action = req["action"]
+    name = req.get("name", "")
+    if action == "sites":
+        return site_inventory()
+    if action in ("createSite", "editSite"):
+        return configure_site(req)
+    if action == "certificates":
+        response = site_inventory()
+        response.update(certificates=available_certificates(), certbot=bool(shutil.which("certbot")))
+        return response
+    if action in ("issue", "attach", "detach", "renew"):
+        return update_tls(req)
+    if action == "services":
+        return services()
+    if action == "control":
+        return control(name, req["verb"])
+    if action == "journal":
+        return journal(name)
+    if action == "databases":
+        return databases()
+    if action == "createDatabase":
+        return create_database(name)
+    if action == "tables":
+        return database_details(name)
+    if action == "grant":
+        return grant_access(req)
+    if action == "backups":
+        return backup_list()
+    if action == "backup":
+        return create_backup(req["kind"], name, req.get("target", ""))
+    if action in ("verify", "restore"):
+        return restore_backup(req)
+    raise Problem("Неизвестная операция.")
+
+
+def main():
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+    os.environ["LC_ALL"] = "C.UTF-8"
+    os.umask(0o022)
+    require(os.geteuid() == 0, "Для управления нужен вход под root.")
+    req = json.loads(sys.stdin.buffer.readline(8192))
+    if req["action"] in {"sites", "services", "journal", "databases", "tables", "certificates", "backups"}:
+        return handle(req)
+    # Serialize mutations across app windows and clients on this server.
+    with open("/run/serverboshqaruvi.lock", "a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem("На сервере уже выполняется операция. Обновите список позже.")
+        # Complete atomic config updates and rollback even if the SSH client leaves.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        return handle(req)
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+    except Problem as error:
+        result = dict(error=str(error))
+    except Exception as error:
+        result = dict(error=f"Операция прервана ({type(error).__name__}). Проверьте состояние сервера.")
+    print(json.dumps(result, ensure_ascii=True))

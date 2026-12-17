@@ -174,14 +174,14 @@ struct CatalogView: View {
             HStack(spacing: compact ? 10 : 14) {
                 WorldMapView(servers: visibleServers, selection: selection) { selection = $0 }
                     .layoutPriority(1)
-                serverList.frame(width: listWidth)
+                serverList(compact: compact).frame(width: listWidth)
             }
             .padding(compact ? 10 : 14)
         }
         .navigationTitle("Серверы")
     }
 
-    private var serverList: some View {
+    private func serverList(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Мои серверы")
@@ -218,7 +218,7 @@ struct CatalogView: View {
                     ScrollView {
                         LazyVStack(spacing: 9) {
                             ForEach(visibleServers) { server in
-                                serverCard(server).id(server.id)
+                                serverCard(server, compact: compact).id(server.id)
                             }
                         }
                         .padding(2)
@@ -240,7 +240,7 @@ struct CatalogView: View {
         .onAppear { screenHeadingFocused = true }
     }
 
-    private func serverCard(_ server: Server) -> some View {
+    private func serverCard(_ server: Server, compact: Bool) -> some View {
         let isSelected = selection == server.id
         let address = server.port == 22 ? server.address : server.endpoint
         return HStack(spacing: 7) {
@@ -248,16 +248,18 @@ struct CatalogView: View {
                 selection = server.id
             } label: {
                 HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "server.rack")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(isSelected ? palette.marker : palette.secondary)
-                        .frame(width: 31, height: 31)
-                        .background(LinearGradient(colors: [palette.raised, palette.panel],
-                                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                                    in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7)
-                            .strokeBorder(isSelected ? palette.marker.opacity(0.42) : palette.border))
-                        .accessibilityHidden(true)
+                    if !compact {
+                        Image(systemName: "server.rack")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(isSelected ? palette.marker : palette.secondary)
+                            .frame(width: 31, height: 31)
+                            .background(LinearGradient(colors: [palette.raised, palette.panel],
+                                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                                        in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7)
+                                .strokeBorder(isSelected ? palette.marker.opacity(0.42) : palette.border))
+                            .accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 4) {
                         Text(server.name)
                             .font(.system(size: 14, weight: .semibold))
@@ -268,9 +270,9 @@ struct CatalogView: View {
                             .foregroundStyle(palette.secondary)
                             .lineLimit(2)
                         Text(address)
-                            .font(.caption2.monospaced())
+                            .font(.caption.monospaced())
                             .foregroundStyle(isSelected ? palette.marker : palette.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+                            .lineLimit(1).minimumScaleFactor(0.9).truncationMode(.middle)
                         if isSelected, !server.notes.isEmpty {
                             Text(server.notes)
                                 .font(.caption)
@@ -302,7 +304,7 @@ struct CatalogView: View {
             .accessibilityLabel("Войти, " + server.name)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 12)
+        .padding(.vertical, 15)
         .background(DashboardPlate(colors: palette, emphasized: isSelected))
         .overlay(alignment: .leading) {
             if isSelected {

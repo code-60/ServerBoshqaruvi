@@ -15,6 +15,7 @@ enum SSHFailure: LocalizedError {
     case connectionLost
     case commandFailed
     case invalidOverview
+    case panelUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -35,7 +36,9 @@ enum SSHFailure: LocalizedError {
         case .connectionLost:
             "SSH-соединение прервано или сервер отклонил соединение."
         case .commandFailed:
-            "Сервер не смог собрать данные для обзора."
+            "Сервер не смог выполнить команду."
+        case .panelUnavailable:
+            "Не удалось получить ответ панели. Проверьте Python 3.11 или новее на сервере и обновите список перед повтором."
         case .invalidOverview:
             "Сервер вернул неполные или неподдерживаемые данные обзора."
         }
@@ -99,9 +102,36 @@ struct SSHConnection: Sendable {
     }
 
     func loadOverview() async throws -> ServerOverview {
+        let output = try await execute(ServerOverview.command, timeoutSeconds: 12)
+        return try ServerOverview(output: output)
+    }
+
+    func manage(_ request: HostingRequest) async throws -> HostingResponse {
+        guard let url = Bundle.main.url(forResource: "Hosting", withExtension: "py") else {
+            throw SSHFailure.panelUnavailable
+        }
+        var input = try Data(contentsOf: url)
+        // Only the bundled program length enters the shell. All form values travel via stdin.
+        let command = "python3 -I -c 'import sys; exec(sys.stdin.buffer.read(\(input.count)))'"
+        input.append(try JSONEncoder().encode(request))
+        input.append(10)
+        let output: String
+        do {
+            output = try await execute(command, input: input, timeoutSeconds: request.timeout)
+        } catch SSHFailure.commandFailed {
+            throw SSHFailure.panelUnavailable
+        }
+        guard let response = try? JSONDecoder().decode(HostingResponse.self, from: Data(output.utf8)) else {
+            throw SSHFailure.panelUnavailable
+        }
+        if let error = response.error { throw HostingError(message: error) }
+        return response
+    }
+
+    private func execute(_ command: String, input: Data? = nil, timeoutSeconds: Int64) async throws -> String {
         let loop = channel.eventLoop
         let result = loop.makePromise(of: String.self)
-        let timeout = loop.scheduleTask(in: .seconds(12)) {
+        let timeout = loop.scheduleTask(in: .seconds(timeoutSeconds)) {
             result.fail(SSHFailure.timedOut)
         }
         defer { timeout.cancel() }
@@ -112,7 +142,7 @@ struct SSHConnection: Sendable {
                 let child = loop.makePromise(of: Channel.self)
                 ssh.createChannel(child) { channel, _ in
                     channel.eventLoop.makeCompletedFuture {
-                        try channel.pipeline.syncOperations.addHandler(OverviewCommandHandler(result))
+                        try channel.pipeline.syncOperations.addHandler(CommandHandler(command, input, result))
                     }
                 }
                 child.futureResult.whenSuccess { child in
@@ -131,7 +161,7 @@ struct SSHConnection: Sendable {
                 result.fail(CancellationError())
             }
             try Task.checkCancellation()
-            return try ServerOverview(output: output)
+            return output
         } catch {
             try Task.checkCancellation()
             throw (error as? SSHFailure) ?? SSHFailure.connectionLost
@@ -239,19 +269,24 @@ private final class AuthenticationHandler: ChannelInboundHandler {
     }
 }
 
-private final class OverviewCommandHandler: ChannelInboundHandler {
+private final class CommandHandler: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
     private var result: EventLoopPromise<String>?
     private var buffer = ByteBuffer()
     private var exitStatus: Int?
 
-    init(_ result: EventLoopPromise<String>) {
+    private let command: String
+    private var input: Data?
+
+    init(_ command: String, _ input: Data?, _ result: EventLoopPromise<String>) {
+        self.command = command
+        self.input = input
         self.result = result
     }
 
     func channelActive(context: ChannelHandlerContext) {
         let channel = context.channel
-        let request = SSHChannelRequestEvent.ExecRequest(command: ServerOverview.command, wantReply: true)
+        let request = SSHChannelRequestEvent.ExecRequest(command: command, wantReply: true)
         context.triggerUserOutboundEvent(request).whenFailure { _ in
             channel.pipeline.fireErrorCaught(SSHFailure.commandFailed)
         }
@@ -261,8 +296,8 @@ private final class OverviewCommandHandler: ChannelInboundHandler {
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let data = unwrapInboundIn(data)
         guard data.type == .channel, case .byteBuffer(let bytes) = data.data else { return }
-        guard buffer.readableBytes + bytes.readableBytes <= 256 * 1024 else {
-            errorCaught(context: context, error: SSHFailure.invalidOverview)
+        guard buffer.readableBytes + bytes.readableBytes <= 4 * 1024 * 1024 else {
+            errorCaught(context: context, error: SSHFailure.commandFailed)
             return
         }
         buffer.writeImmutableBuffer(bytes)
@@ -270,6 +305,14 @@ private final class OverviewCommandHandler: ChannelInboundHandler {
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
+        case is ChannelSuccessEvent:
+            guard let input else { return }
+            self.input = nil
+            let channel = context.channel
+            let payload = SSHChannelData(type: .channel, data: .byteBuffer(ByteBuffer(bytes: input)))
+            channel.writeAndFlush(payload).whenFailure { _ in
+                channel.pipeline.fireErrorCaught(SSHFailure.commandFailed)
+            }
         case let status as SSHChannelRequestEvent.ExitStatus:
             exitStatus = status.exitStatus
         case is ChannelFailureEvent:

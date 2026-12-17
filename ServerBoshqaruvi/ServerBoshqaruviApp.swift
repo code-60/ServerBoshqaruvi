@@ -19,27 +19,29 @@ struct DashboardColors {
 
     init(_ scheme: ColorScheme) { dark = scheme == .dark }
 
-    var background: Color { color(0x111925, 0xEDF1F6) }
-    var panel: Color { color(0x192433, 0xFAFCFE) }
-    var raised: Color { color(0x243247, 0xE6EDF5) }
-    var border: Color { color(0x394A61, 0xC7D3E0) }
-    var text: Color { color(0xF1F5FD, 0x19283B) }
-    var secondary: Color { color(0xAEBED3, 0x4C6078) }
-    var selection: Color { color(0x263E5B, 0xDDEAFB) }
-    var marker: Color { color(0x8CC4FA, 0x285989) }
+    var background: Color { color(0x101317, 0xEDF1F6) }
+    var panel: Color { color(0x171C21, 0xFAFCFE) }
+    var raised: Color { color(0x252D34, 0xE6EDF5) }
+    var border: Color { color(0x35414B, 0xC7D3E0) }
+    var text: Color { color(0xEFF5F5, 0x19283B) }
+    var secondary: Color { color(0xB1BEC6, 0x4C6078) }
+    var selection: Color { color(0x183737, 0xD8F0ED) }
+    var marker: Color { color(0x64E1D0, 0x00675F) }
     var markerInk: Color { color(0x122337, 0xFFFFFF) }
-    var success: Color { color(0x91DAC4, 0x23614F) }
+    var success: Color { color(0x97DFAD, 0x23614F) }
     var error: Color { color(0xFFA99E, 0x922C26) }
-    var accent: Color { color(0x375F8B, 0x315A89) }
-    var water: Color { color(0x0A1524, 0xE0EAF3) }
-    var waterHighlight: Color { color(0x143351, 0xF1F7FC) }
-    var land: Color { color(0x20354D, 0xBCD0DF) }
-    var landLine: Color { color(0x6886A3, 0x536D84) }
-    var mapSelection: Color { color(0x2A608C, 0x88B6DF) }
-    var surfaceTop: Color { color(0x23374F, 0xFDFEFF) }
-    var surfaceBottom: Color { color(0x142133, 0xEFF4FA) }
-    var selectionTop: Color { color(0x294A70, 0xEDF5FF) }
-    var blueButton: Color { color(0x336BB2, 0x356BA9) }
+    var accent: Color { color(0x11625D, 0x145F59) }
+    var water: Color { color(0x091116, 0xE0EAF3) }
+    var waterHighlight: Color { color(0x182D35, 0xF1F7FC) }
+    var land: Color { color(0x233740, 0xBCD0DF) }
+    var landLine: Color { color(0x5D7B85, 0x536D84) }
+    var mapSelection: Color { color(0x156760, 0x8ECBC5) }
+    var surfaceTop: Color { color(0x20282F, 0xFDFEFF) }
+    var surfaceBottom: Color { color(0x191E25, 0xEFF4FA) }
+    var selectionTop: Color { color(0x1E4142, 0xEDF5FF) }
+    var chartGold: Color { color(0xEAB379, 0x955100) }
+    var chartBlue: Color { color(0x8DABFF, 0x345AB1) }
+    var primaryButton: Color { color(0x137369, 0x11736A) }
 
     private func color(_ darkValue: UInt32, _ lightValue: UInt32) -> Color {
         let value = dark ? darkValue : lightValue
@@ -62,7 +64,7 @@ struct DashboardPlate: View {
         shape.fill(LinearGradient(colors: [top, bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
             .overlay {
                 shape.strokeBorder(LinearGradient(
-                    colors: [edge.opacity(contrast == .increased ? 1 : (emphasized ? 0.78 : 0.58)), colors.border],
+                    colors: [edge.opacity(contrast == .increased ? 1 : (emphasized ? 0.64 : 0.26)), colors.border],
                     startPoint: .topLeading, endPoint: .bottomTrailing
                 ))
             }
@@ -111,7 +113,7 @@ struct DashboardActionStyle: ButtonStyle {
             .padding(.horizontal, 11)
             .frame(minHeight: 30)
             .background(LinearGradient(
-                colors: prominent ? [colors.blueButton, colors.accent] : [colors.raised, colors.panel],
+                colors: prominent ? [colors.primaryButton, colors.accent] : [colors.raised, colors.panel],
                 startPoint: .top, endPoint: .bottom
             ), in: shape)
             .overlay(shape.strokeBorder(focused || contrast == .increased ? colors.marker : colors.border))

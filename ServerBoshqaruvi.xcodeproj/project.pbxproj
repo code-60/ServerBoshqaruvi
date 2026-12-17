@@ -23,6 +23,10 @@
 		2487708A1D4B409EA1156D0F = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1E; };
 		2487708A1D4B409EA1156D10 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D1F; };
 		2487708A1D4B409EA1156D80 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D81; };
+		2487708A1D4B409EA1156D82 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D83; };
+		2487708A1D4B409EA1156D84 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D85; };
+		2487708A1D4B409EA1156D86 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D87; };
+		2487708A1D4B409EA1156D88 = {isa = PBXBuildFile; fileRef = 2487708A1D4B409EA1156D89; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -42,6 +46,10 @@
 		2487708A1D4B409EA1156D1E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorldMapView.swift; sourceTree = "<group>"; };
 		2487708A1D4B409EA1156D1F = {isa = PBXFileReference; lastKnownFileType = text.json; path = WorldGeography.json; sourceTree = "<group>"; };
 		2487708A1D4B409EA1156D81 = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = WorldRelief.jpg; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D83 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hosting.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D85 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostingView.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D87 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostingForm.swift; sourceTree = "<group>"; };
+		2487708A1D4B409EA1156D89 = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = Hosting.py; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -76,6 +84,10 @@
 				2487708A1D4B409EA1156D1D,
 				2487708A1D4B409EA1156D1E,
 				2487708A1D4B409EA1156D1F,
+				2487708A1D4B409EA1156D83,
+				2487708A1D4B409EA1156D85,
+				2487708A1D4B409EA1156D87,
+				2487708A1D4B409EA1156D89,
 				2487708A1D4B409EA1156D81,
 			);
 			path = ServerBoshqaruvi;
@@ -129,7 +141,7 @@
 		2487708A1D4B409EA1156D33 = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (2487708A1D4B409EA1156D05, 2487708A1D4B409EA1156D10, 2487708A1D4B409EA1156D80);
+			files = (2487708A1D4B409EA1156D05, 2487708A1D4B409EA1156D10, 2487708A1D4B409EA1156D88, 2487708A1D4B409EA1156D80);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
@@ -149,6 +161,9 @@
 				2487708A1D4B409EA1156D0C,
 				2487708A1D4B409EA1156D0D,
 				2487708A1D4B409EA1156D0E,
+				2487708A1D4B409EA1156D82,
+				2487708A1D4B409EA1156D84,
+				2487708A1D4B409EA1156D86,
 				2487708A1D4B409EA1156D0F,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -163,11 +178,11 @@
 				CODE_SIGN_ENTITLEMENTS = ServerBoshqaruvi/ServerBoshqaruvi.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				MARKETING_VERSION = 0.4.3;
+				MARKETING_VERSION = 0.5.0;
 				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
@@ -181,11 +196,11 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				MARKETING_VERSION = 0.4.3;
+				MARKETING_VERSION = 0.5.0;
 				PRODUCT_BUNDLE_IDENTIFIER = uz.serverboshqaruvi.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};

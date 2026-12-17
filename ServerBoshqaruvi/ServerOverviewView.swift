@@ -8,6 +8,7 @@ struct ServerWorkspaceView: View {
         case files = "Файлы"
         case backups = "Бэкапы"
         case certificates = "SSL"
+        case services = "Службы"
 
         var id: Self { self }
 
@@ -18,11 +19,21 @@ struct ServerWorkspaceView: View {
             case .databases: "cylinder"
             case .files: "folder"
             case .backups: "clock.arrow.circlepath"
-            case .certificates: "lock"
+            case .certificates: "lock.shield"
+            case .services: "gearshape.2"
             }
         }
 
-        var isAvailable: Bool { self == .overview || self == .files }
+        var page: HostingRequest.Action? {
+            switch self {
+            case .sites: .sites
+            case .databases: .databases
+            case .backups: .backups
+            case .certificates: .certificates
+            case .services: .services
+            default: nil
+            }
+        }
     }
 
     let server: Server
@@ -39,6 +50,8 @@ struct ServerWorkspaceView: View {
     @State private var overview: ServerOverview?
     @State private var refreshTask: Task<Void, Never>?
     @State private var overviewError: String?
+    @State private var changing = false
+    @State private var history: [ServerOverview] = []
 
     private var palette: DashboardColors { DashboardColors(scheme) }
 
@@ -62,6 +75,17 @@ struct ServerWorkspaceView: View {
                         ServerFilesView(files: files)
                             .padding(compact ? 16 : 24)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let page = section.page, let session, let files {
+                        HostingView(page: page, server: server, connection: session, filesBusy: files.busy,
+                                    changing: $changing) { path in
+                            guard !files.busy else { return }
+                            files.browse(path)
+                            section = .files
+                        } navigate: { action in
+                            if let target = Section.allCases.first(where: { $0.page == action }) { section = target }
+                        }
+                        .id(page)
+                        .padding(compact ? 16 : 24)
                     } else {
                         ScrollView {
                             overviewContent(width: geometry.size.width - (sidebarVisible ? (compact ? 180 : 208) : 0) - (compact ? 32 : 48))
@@ -74,6 +98,13 @@ struct ServerWorkspaceView: View {
         }
         .navigationTitle(server.name)
         .toolbar { workspaceToolbar }
+        .task(id: section) {
+            guard section == .overview else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(15)) } catch { break }
+                if session != nil { refresh() }
+            }
+        }
         .onAppear {
             if let session, sessionWatcher == nil { observe(session) }
         }
@@ -101,6 +132,7 @@ struct ServerWorkspaceView: View {
             .help(sidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель")
             Button("Серверы", systemImage: "chevron.left", action: requestLeave)
                 .help("Вернуться к списку серверов")
+                .disabled(changing)
         }
         ToolbarItemGroup(placement: .primaryAction) {
             if session != nil {
@@ -111,6 +143,7 @@ struct ServerWorkspaceView: View {
                 .fixedSize()
                 .help("Активный SSH-сеанс")
                 Button("Отключить", systemImage: "power", action: requestLeave)
+                    .disabled(changing)
                     .help("Отключить SSH")
             } else {
                 Button("Подключиться снова", systemImage: "bolt.horizontal.circle") { showLogin = true }
@@ -122,28 +155,32 @@ struct ServerWorkspaceView: View {
     private var sidebar: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "server.rack").accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 6) {
+                    RackMark(color: palette.marker).frame(width: 37, height: 37)
+                    Text(server.name).font(.headline).lineLimit(2)
                     Text(server.endpoint).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(palette.secondary)
                 }
-                .foregroundStyle(palette.secondary)
+                .foregroundStyle(palette.text)
                 .padding(.horizontal, 8).padding(.vertical, 9)
                 .help(server.endpoint)
                 Divider().padding(.bottom, 6)
                 ForEach(Section.allCases) { item in
+                    if item == .backups {
+                        Divider().padding(.vertical, 7)
+                    }
                     Button {
                         section = item
+                        if item == .overview { refresh() }
                     } label: {
-                        HStack {
-                            Label(item.rawValue, systemImage: item.symbol)
+                        HStack(spacing: 10) {
+                            Image(systemName: item.symbol).frame(width: 18).accessibilityHidden(true)
+                            Text(item.rawValue).fontWeight(section == item ? .semibold : .regular)
                             Spacer(minLength: 1)
-                            if !item.isAvailable {
-                                Text("Готовится").font(.caption2)
-                            }
                         }
-                        .foregroundStyle(item.isAvailable ? palette.text : palette.secondary)
+                        .foregroundStyle(section == item ? palette.marker : palette.text)
                         .padding(.horizontal, 9)
-                        .frame(height: 34)
+                        .frame(height: 37)
                         .background(section == item ? palette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
                         .overlay {
                             if section == item && contrast == .increased {
@@ -154,8 +191,8 @@ struct ServerWorkspaceView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(section == item ? .isSelected : [])
-                    .disabled(!item.isAvailable || (session == nil && item == .files))
-                    .help(item.isAvailable ? item.rawValue : "Раздел готовится")
+                    .disabled(changing || (session == nil && item != .overview))
+                    .help(item.rawValue)
                 }
             }
             .padding(9)
@@ -187,7 +224,7 @@ struct ServerWorkspaceView: View {
                 Label("Соединение прервано", systemImage: "wifi.slash")
                     .foregroundStyle(palette.error)
             }
-            if refreshTask != nil {
+            if refreshTask != nil && overview == nil {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text("Получаю данные сервера").foregroundStyle(palette.secondary)
@@ -199,6 +236,7 @@ struct ServerWorkspaceView: View {
             }
             if let overview {
                 metrics(overview, width: width)
+                LoadHistory(samples: history, colors: palette)
                 if width >= 740 {
                     HStack(alignment: .top, spacing: 12) {
                         processes(overview)
@@ -208,7 +246,8 @@ struct ServerWorkspaceView: View {
                     processes(overview)
                     disks(overview)
                 }
-                Text("Обновлено " + overview.fetchedAt.formatted(date: .omitted, time: .standard))
+                Text("Обновлено " + overview.fetchedAt.formatted(date: .omitted, time: .standard)
+                     + (session == nil ? "" : "   ·   Интервал 15 с"))
                     .font(.caption)
                     .foregroundStyle(palette.secondary)
             }
@@ -397,6 +436,7 @@ struct ServerWorkspaceView: View {
 
     private func connected(_ connection: SSHConnection) {
         overview = nil
+        history.removeAll()
         session = connection
         files = ServerFiles(connection: connection)
         observe(connection)
@@ -420,6 +460,7 @@ struct ServerWorkspaceView: View {
                 let snapshot = try await session.loadOverview()
                 try Task.checkCancellation()
                 overview = snapshot
+                history = Array((history + [snapshot]).suffix(40))
             } catch {
                 guard !Task.isCancelled else { return }
                 overviewError = "Не удалось обновить обзор. " + error.localizedDescription
@@ -428,6 +469,7 @@ struct ServerWorkspaceView: View {
     }
 
     private func disconnect() {
+        changing = false
         refreshTask?.cancel()
         refreshTask = nil
         sessionWatcher?.cancel()
@@ -449,6 +491,73 @@ struct ServerWorkspaceView: View {
         formatter.unitsStyle = .abbreviated
         return formatter.string(from: TimeInterval(seconds)) ?? String(seconds) + " с"
     }
+}
+
+private struct LoadHistory: View {
+    let samples: [ServerOverview]
+    let colors: DashboardColors
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Динамика нагрузки").font(.headline)
+                Spacer()
+                ForEach(0..<3, id: \.self) { index in
+                    HStack(spacing: 5) {
+                        Capsule().fill(series[index]).frame(width: 14, height: 3)
+                        Text(["1 мин", "5 мин", "15 мин"][index]).font(.caption)
+                    }
+                }
+            }
+            if let first = samples.first, let last = samples.last {
+                let maxLoad = max(1, ceil(samples.flatMap(\.load).max() ?? 0))
+                let interval = max(15, last.fetchedAt.timeIntervalSince(first.fetchedAt))
+                HStack(spacing: 10) {
+                    VStack(alignment: .trailing) {
+                        Text(maxLoad, format: .number)
+                        Spacer()
+                        Text("0")
+                    }.font(.caption.monospacedDigit()).foregroundStyle(colors.secondary)
+                    Canvas { context, size in
+                        let height = size.height - 8
+                        for row in 0...4 {
+                            let y = 4 + CGFloat(row) * height / 4
+                            var rule = Path()
+                            rule.move(to: CGPoint(x: 0, y: y))
+                            rule.addLine(to: CGPoint(x: size.width, y: y))
+                            context.stroke(rule, with: .color(colors.border.opacity(0.65)), lineWidth: 0.6)
+                        }
+                        for index in [2, 1, 0] {
+                            var line = Path()
+                            var end = CGPoint.zero
+                            for sample in samples {
+                                let seconds = sample.fetchedAt.timeIntervalSince(first.fetchedAt)
+                                end = CGPoint(x: 4 + seconds / interval * (size.width - 8),
+                                              y: 4 + height * (1 - sample.load[index] / maxLoad))
+                                if line.isEmpty { line.move(to: end) } else { line.addLine(to: end) }
+                            }
+                            context.stroke(line, with: .color(series[index]), lineWidth: index == 0 ? 2.2 : 1.5)
+                            context.fill(Path(ellipseIn: CGRect(x: end.x-3, y: end.y-3, width: 6, height: 6)),
+                                         with: .color(series[index]))
+                        }
+                    }
+                    .accessibilityLabel("История нагрузки за текущий сеанс. Замеров " + String(samples.count))
+                }
+                .frame(height: 92)
+                HStack {
+                    Text(first.fetchedAt, style: .time)
+                    Spacer()
+                    if samples.count == 1 { Text("Первый замер") }
+                    else { Text(last.fetchedAt.formatted(date: .omitted, time: .standard)) }
+                }
+                .font(.caption.monospacedDigit()).foregroundStyle(colors.secondary)
+            }
+        }
+        .padding(16)
+        .background(DashboardPlate(colors: colors))
+    }
+
+    private var series: [Color] { [colors.marker, colors.chartBlue, colors.chartGold] }
 }
 
 private struct CapacityDial: View {
