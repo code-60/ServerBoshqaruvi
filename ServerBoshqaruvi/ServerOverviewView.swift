@@ -125,14 +125,21 @@ struct ServerWorkspaceView: View {
 
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .navigation) {
-            Button(sidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель", systemImage: "sidebar.left") {
-                sidebarVisible.toggle()
-            }
-            .help(sidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель")
-            Button("Серверы", systemImage: "chevron.left", action: requestLeave)
+        navigationItem {
+            let title = sidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель"
+            Button { sidebarVisible.toggle() } label: { navigationIcon("sidebar.left") }
+                .accessibilityLabel(title)
+                .help(title)
+                .padding(.leading, 6)
+                .padding(.trailing, 3)
+        }
+        navigationItem {
+            Button(action: requestLeave) { navigationIcon("chevron.left") }
+                .accessibilityLabel("Вернуться к списку серверов")
                 .help("Вернуться к списку серверов")
                 .disabled(changing)
+                .padding(.leading, 3)
+                .padding(.trailing, 28)
         }
         if session != nil {
             if #available(macOS 26.0, *) {
@@ -151,6 +158,31 @@ struct ServerWorkspaceView: View {
                 Button("Подключиться снова", systemImage: "bolt.horizontal.circle") { showLogin = true }
                     .buttonStyle(.borderedProminent)
             }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func navigationItem<Content: View>(@ViewBuilder content: () -> Content) -> some ToolbarContent {
+        let item = ToolbarItem(placement: .navigation) {
+            content().buttonStyle(.plain).fixedSize()
+        }
+        if #available(macOS 26.0, *) {
+            item.sharedBackgroundVisibility(.hidden)
+        } else {
+            item
+        }
+    }
+
+    @ViewBuilder
+    private func navigationIcon(_ symbol: String) -> some View {
+        let icon = Image(systemName: symbol)
+            .font(.system(size: 15, weight: .medium))
+            .frame(width: 36, height: 36)
+            .contentShape(Circle())
+        if #available(macOS 26.0, *) {
+            icon.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            icon.background(.regularMaterial, in: Circle())
         }
     }
 
