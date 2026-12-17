@@ -134,22 +134,37 @@ struct ServerWorkspaceView: View {
                 .help("Вернуться к списку серверов")
                 .disabled(changing)
         }
-        ToolbarItemGroup(placement: .primaryAction) {
-            if session != nil {
-                HStack(spacing: 5) {
-                    Circle().fill(palette.success).frame(width: 6, height: 6).accessibilityHidden(true)
-                    Text("Подключено").font(.caption).foregroundStyle(palette.success)
-                }
-                .fixedSize()
-                .help("Активный SSH-сеанс")
+        if session != nil {
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .primaryAction) { connectionStatus }
+                    .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .primaryAction) { connectionStatus }
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button("Отключить", systemImage: "power", action: requestLeave)
                     .disabled(changing)
                     .help("Отключить SSH")
-            } else {
+            }
+        } else {
+            ToolbarItem(placement: .primaryAction) {
                 Button("Подключиться снова", systemImage: "bolt.horizontal.circle") { showLogin = true }
                     .buttonStyle(.borderedProminent)
             }
         }
+    }
+
+    private var connectionStatus: some View {
+        HStack(spacing: 7) {
+            Circle().frame(width: 7, height: 7).accessibilityHidden(true)
+            Text("Подключено").font(.callout.weight(.medium))
+        }
+        .foregroundStyle(palette.success)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(palette.success.opacity(0.1), in: Capsule())
+        .fixedSize()
+        .help("Активный SSH-сеанс")
     }
 
     private var sidebar: some View {
