@@ -19,6 +19,7 @@ import uuid
 ETC = Path("/etc")
 OPT = Path("/opt")
 MGRCTL = Path("/usr/local/mgr5/sbin/mgrctl")
+ISP_APACHE = re.compile(r"apache2-isp[-@]php([0-9])([0-9]+)")
 ENABLED = ETC / "nginx/sites-enabled"
 WEB = Path("/var/www")
 CERTS = Path("/etc/letsencrypt/live")
@@ -184,7 +185,8 @@ def site_files():
     yield ETC / "nginx/conf.d", "*.conf", "Nginx"
     yield ETC / "apache2/sites-enabled", "*.conf", "Apache"
     yield ETC / "nginx/vhosts", "**/*.conf", "Nginx"
-    for apache in [ETC / "apache2", *ETC.glob("apache2-isp@php[0-9]*")]:
+    alternatives = (p for p in ETC.glob("apache2-isp*") if ISP_APACHE.fullmatch(p.name))
+    for apache in [ETC / "apache2", *sorted(alternatives)]:
         for folder in ("vhosts", "conf/vhosts"):
             yield apache / folder, "**/*.conf", "Apache"
 
@@ -242,9 +244,13 @@ def php_versions(config, pools, file):
             versions.update(pools[target])
         elif match := re.search(r"/php(\d+\.\d+)-fpm\.sock$", target):
             versions.add(match[1])
-    for directive in config["fcgiwrapper"] + config["fcgidwrapper"] + config["scriptalias"] + [str(file)]:
-        if match := re.search(r"/(?:php-bin-isp-php|opt/php|apache2-isp@php)(\d)(\d+)/", directive):
+    for directive in config["fcgiwrapper"] + config["fcgidwrapper"] + config["scriptalias"]:
+        if match := re.search(r"/(?:php-bin-isp-php|opt/php)(\d)(\d+)/", directive):
             versions.add(".".join(match.groups()))
+    if file.is_relative_to(ETC):
+        instance = ISP_APACHE.fullmatch(file.relative_to(ETC).parts[0])
+        if instance:
+            versions.add(".".join(instance.groups()))
     if not versions and any("x-httpd-php" in line for line in handlers + config["addtype"] + config["addhandler"]):
         for path in (ETC / "apache2/mods-enabled").glob("php*.load"):
             if match := re.fullmatch(r"php(\d+\.\d+)\.load", path.name):

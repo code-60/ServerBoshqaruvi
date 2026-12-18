@@ -229,6 +229,48 @@ class SiteInventoryTests(unittest.TestCase):
         self.assertNotIn("expires", public)
         self.run_command.assert_not_called()
 
+    def test_ispmanager_apache_versions_merge_with_nginx(self):
+        self.write("etc/apache2/mods-enabled/php8.3.load", "")
+        versions = ["8.3"] * 3 + ["8.4"] * 2 + ["8.5"] * 3
+        for i, version in enumerate(versions):
+            domain = f"shop{i}.test"
+            root = f"/var/www/team/data/www/{domain}"
+            self.write(f"etc/nginx/vhosts/team/{domain}.conf", f"""
+                server {{ listen 80; server_name {domain}; return 301 https://$host$request_uri; }}
+                server {{ listen 443 ssl; server_name {domain} www.{domain}; root {root}; }}
+            """)
+            apache = "apache2" if version == "8.3" else "apache2-isp-php" + version.replace(".", "")
+            self.write(f"etc/{apache}/vhosts/team/{domain}.conf", f"""
+                <VirtualHost *:8080>
+                    ServerName {domain}
+                    DocumentRoot {root}/
+                    SetHandler application/x-httpd-php
+                </VirtualHost>
+            """)
+        result = panel.handle({"action": "sites"})
+        self.assertTrue(result["readOnly"])
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(len(result["sites"]), len(versions))
+        for i, site in enumerate(result["sites"]):
+            with self.subTest(domain=site["name"]):
+                self.assertEqual(site["name"], f"shop{i}.test")
+                self.assertEqual(site["engine"], "Nginx + Apache")
+                self.assertEqual(site["mode"], versions[i])
+                self.assertEqual(site["path"], f"/var/www/team/data/www/shop{i}.test")
+                self.assertEqual(site["aliases"], [f"www.shop{i}.test"])
+                self.assertTrue(site["tls"])
+        self.run_command.assert_not_called()
+
+    def test_ispmanager_apache_directory_names(self):
+        for directory, domain in [("apache2-isp@php82", "a.test"), ("apache2-isp-php84", "b.test"),
+                                  ("apache2-isp-php85.old", "ignore.test")]:
+            self.write(f"etc/{directory}/conf/vhosts/user/{domain}.conf",
+                       f"<VirtualHost *:80>\nServerName {domain}\n</VirtualHost>")
+        result = panel.site_inventory()
+        self.assertTrue(result["readOnly"])
+        self.assertEqual([(s["name"], s["mode"]) for s in result["sites"]],
+                         [("a.test", "8.2"), ("b.test", "8.4")])
+
     def test_apache_wrapper_and_module(self):
         self.write("etc/apache2/mods-enabled/php8.3.load", "")
         self.write("etc/apache2/conf/vhosts/owner/example.conf", """
