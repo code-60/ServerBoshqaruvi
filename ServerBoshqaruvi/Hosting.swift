@@ -2,6 +2,7 @@ import Foundation
 
 struct HostingError: LocalizedError {
     let message: String
+    let unconfirmed: Bool
     var errorDescription: String? { message }
 }
 
@@ -25,6 +26,10 @@ struct HostingRequest: Encodable, Identifiable, Sendable {
     var user = ""
     var password = ""
     var target = ""
+    var isp = false
+    var owner = ""
+    var previous = ""
+    var certificateID = ""
 
     var id: String { action.rawValue + name + verb }
 
@@ -44,14 +49,14 @@ struct HostingRequest: Encodable, Identifiable, Sendable {
         case .services: "Службы"
         case .backups: "Бэкапы"
         case .createSite: "Создать сайт"
-        case .editSite: "Настройки сайта"
+        case .editSite: isp ? (active ? "Включить сайт" : "Приостановить сайт") : "Настройки сайта"
         case .tables: "Таблицы и доступ"
         case .createDatabase: "Создать базу"
         case .grant: "Добавить пользователя"
         case .issue: "Выпустить сертификат"
         case .attach: "Подключить сертификат"
         case .detach: "Отключить HTTPS"
-        case .renew: "Проверить продление"
+        case .renew: isp ? "Запросить продление" : "Проверить продление"
         case .backup: "Создать копию"
         case .verify: "Проверить SHA-256"
         case .restore: "Восстановить копию"
@@ -73,6 +78,8 @@ struct HostingResponse: Decodable, Sendable {
         let active, managed, tls: Bool
         let aliases: [String]
         let expires: TimeInterval?
+        let owner: String?
+        let stateKnown: Bool?
         var id: String { [engine, name, path, String(managed)].joined(separator: "\n") }
         var phpLabel: String {
             if !mode.isEmpty { return "PHP " + mode }
@@ -87,6 +94,7 @@ struct HostingResponse: Decodable, Sendable {
     struct Database: Decodable, Identifiable {
         let name: String
         let size, count: Int64
+        let actionable: Bool?
         var id: String { name }
     }
     struct Service: Decodable, Identifiable {
@@ -97,7 +105,16 @@ struct HostingResponse: Decodable, Sendable {
         let id, name: String
         let starts, expires: TimeInterval
         let domains: [String]
+        let selectable, renewable: Bool?
+        let owner: String?
         var period: String { Self.dateLabel(starts) + " — " + Self.dateLabel(expires) }
+
+        func covers(_ host: String) -> Bool {
+            domains.contains { name in
+                name == host || (name.hasPrefix("*.") && host.contains(".")
+                    && name.dropFirst(2) == host.drop(while: { $0 != "." }).dropFirst())
+            }
+        }
 
         private static func dateLabel(_ value: TimeInterval) -> String {
             Date(timeIntervalSince1970: value)
@@ -130,4 +147,19 @@ struct HostingResponse: Decodable, Sendable {
     let modes: [String]?
     let journal, readOnly: Bool?
     let skipped: Int?
+    let owners: [String]?
+    let isp, certbot, unconfirmed: Bool?
+
+    var sslSites: [Site] {
+        guard readOnly == false else { return [] }
+        return (sites ?? []).filter { isp == true ? $0.owner != nil : $0.managed }
+    }
+
+    func choices(for name: String, owner: String) -> [Certificate] {
+        let now = Date.now.timeIntervalSince1970
+        return (certificates ?? []).filter {
+            $0.selectable == true && ($0.owner ?? "") == owner && $0.covers(name)
+                && $0.starts <= now && $0.expires > now
+        }
+    }
 }

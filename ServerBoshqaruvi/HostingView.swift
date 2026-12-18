@@ -5,9 +5,10 @@ struct HostingView: View {
     let server: Server
     let connection: SSHConnection
     let filesBusy: Bool
+    let sslTarget: String
     @Binding var changing: Bool
     let openFiles: (String) -> Void
-    let navigate: (HostingRequest.Action) -> Void
+    let navigate: (HostingRequest.Action, String) -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var data: HostingResponse?
     @State private var form: HostingRequest?
@@ -17,6 +18,7 @@ struct HostingView: View {
     @State private var folder: String?
     @State private var detail: Detail?
     @State private var query = ""
+    @State private var connections = false
 
     private struct Detail: Identifiable {
         let id: String
@@ -38,7 +40,8 @@ struct HostingView: View {
                 }
                 .labelStyle(.iconOnly).help("Обновить").buttonStyle(DashboardActionStyle(colors: colors))
                 if (page == .sites && data?.readOnly == false) || page == .databases {
-                    let newItem = HostingRequest(action: page == .sites ? .createSite : .createDatabase)
+                    let newItem = HostingRequest(action: page == .sites ? .createSite : .createDatabase,
+                                                 isp: data?.isp == true, owner: data?.owners?.first ?? "")
                     Button(newItem.title, systemImage: "plus") { form = newItem }
                         .buttonStyle(DashboardActionStyle(colors: colors, prominent: true))
                         .disabled(data == nil || data?.warning?.isEmpty == false)
@@ -82,7 +85,18 @@ struct HostingView: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task { await refresh() }
+        .task {
+            if page == .certificates && !sslTarget.isEmpty {
+                query = sslTarget
+                connections = true
+            }
+            await refresh()
+        }
+        .onChange(of: sslTarget) { _, target in
+            guard page == .certificates else { return }
+            query = target
+            connections = !target.isEmpty
+        }
         .sheet(item: $form) { command in
             HostingForm(request: command, server: server, data: data, connection: connection,
                         changing: $changing) { response in
@@ -147,6 +161,9 @@ struct HostingView: View {
         let all = response.sites ?? []
         let items = all.filter { matches($0.name) || matches($0.path) || $0.aliases.contains(where: matches) }
         filterBar(query.isEmpty ? "Всего сайтов" : "Найдено", count: items.count)
+        if response.isp == true && response.readOnly == false {
+            notice("Управление через ispmanager", icon: "server.rack", color: colors.marker)
+        }
         if let skipped = response.skipped, skipped > 0 {
             notice("Пропущено конфигураций — \(skipped). Список может быть неполным.",
                    icon: "exclamationmark.triangle", color: colors.chartGold)
@@ -165,14 +182,30 @@ struct HostingView: View {
                     VStack(alignment: .leading, spacing: 7) { siteDetails(site) }
                 }
                 .font(.callout).foregroundStyle(colors.secondary)
-                if response.readOnly == false {
-                    HStack {
+                if response.isp == true {
+                    if response.readOnly == false, let owner = site.owner {
+                        ActionRow {
+                            Button("SSL", systemImage: "lock") { navigate(.certificates, site.name) }
+                            if site.stateKnown != true || !site.active {
+                                Button("Включить…") {
+                                    form = .init(action: .editSite, name: site.name, active: true, isp: true, owner: owner)
+                                }
+                            }
+                            if site.stateKnown != true || site.active {
+                                Button("Приостановить…") {
+                                    form = .init(action: .editSite, name: site.name, active: false, isp: true, owner: owner)
+                                }
+                            }
+                        }
+                    }
+                } else if response.readOnly == false {
+                    ActionRow {
                         if !site.path.isEmpty { fileButton(site.path) }
                         if site.managed {
                             Button("Настройки", systemImage: "slider.horizontal.3") {
                                 form = HostingRequest(action: .editSite, name: site.name, mode: site.mode, active: site.active)
                             }.disabled(response.warning?.isEmpty == false)
-                            Button("SSL") { navigate(.certificates) }
+                            Button("SSL", systemImage: "lock") { navigate(.certificates, site.name) }
                         }
                         if site.path.hasPrefix("/var/www/") || site.path.hasPrefix("/srv/www/") {
                             Button("Бэкап", systemImage: "archivebox") {
@@ -186,7 +219,8 @@ struct HostingView: View {
     }
 
     @ViewBuilder private func siteDetails(_ site: HostingResponse.Site) -> some View {
-        if site.managed {
+        if let owner = site.owner { Label(owner, systemImage: "person") }
+        if site.managed || site.stateKnown == true {
             state(site.active ? "Включён" : "Приостановлен", on: site.active)
         }
         Text(site.engine)
@@ -200,19 +234,28 @@ struct HostingView: View {
     @ViewBuilder private func databases(_ response: HostingResponse) -> some View {
         let all = response.databases ?? []
         let items = all.filter { matches($0.name) }
-        filterBar("MySQL · локальный сокет", count: all.count)
-        if items.isEmpty { empty("Базы не найдены", symbol: "cylinder") }
+        filterBar("MySQL · локальный сокет", count: items.count)
+        if items.isEmpty { empty(query.isEmpty ? "Базы не найдены" : "Нет совпадений", symbol: "cylinder") }
         ForEach(items) { db in
             card(db.name, symbol: "cylinder", subtitle: bytes(db.size) + "  ·  Таблиц и представлений " + String(db.count)) {
-                HStack {
-                    Button("Таблицы", systemImage: "tablecells") { read(.init(action: .tables, name: db.name)) }
-                    Button("Пользователь", systemImage: "person.badge.plus") {
-                        form = HostingRequest(action: .grant, name: db.name)
-                    }
-                    Button("Бэкап", systemImage: "archivebox") {
-                        form = HostingRequest(action: .backup, name: db.name, kind: "database")
-                    }
+                if db.actionable == false {
+                    Text("Только просмотр. Для операций имя базы должно содержать латинские буквы, цифры или знак подчёркивания.")
+                        .font(.callout).foregroundStyle(colors.secondary)
+                } else {
+                    databaseActions(db)
                 }
+            }
+        }
+    }
+
+    private func databaseActions(_ db: HostingResponse.Database) -> some View {
+        ActionRow {
+            Button("Таблицы", systemImage: "tablecells") { read(.init(action: .tables, name: db.name)) }
+            Button("Пользователь", systemImage: "person.badge.plus") {
+                form = HostingRequest(action: .grant, name: db.name)
+            }
+            Button("Бэкап", systemImage: "archivebox") {
+                form = HostingRequest(action: .backup, name: db.name, kind: "database")
             }
         }
     }
@@ -220,25 +263,100 @@ struct HostingView: View {
     @ViewBuilder private func certificates(_ response: HostingResponse) -> some View {
         let all = response.certificates ?? []
         let items = all.filter { matches($0.name) || $0.domains.contains(where: matches) }
-        filterBar(query.isEmpty ? "Всего сертификатов" : "Найдено", count: items.count)
-        notice("Только просмотр. Сертификаты отсортированы по дате окончания.",
-               icon: "eye", color: colors.secondary)
+        let sites = response.sslSites
+        if !sites.isEmpty {
+            Picker("Раздел SSL", selection: $connections) {
+                Text("Сертификаты · \(all.count)").tag(false)
+                Text("Подключение · \(sites.count)").tag(true)
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .frame(maxWidth: 410)
+        }
         if let skipped = response.skipped, skipped > 0 {
             notice("Пропущено файлов — \(skipped). Список может быть неполным.",
                    icon: "exclamationmark.triangle", color: colors.chartGold)
         }
-        if items.isEmpty {
-            empty(query.isEmpty ? "Сертификаты не найдены" : "Нет совпадений", symbol: "lock.shield")
-        }
-        ForEach(items) { cert in
-            card(cert.name, symbol: "checkmark.seal", subtitle: "") {
-                Text(cert.domains.isEmpty ? "Домены не указаны" : cert.domains.joined(separator: ", "))
-                    .font(.callout).textSelection(.enabled)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) { certificateDates(cert) }.fixedSize()
-                    VStack(alignment: .leading, spacing: 6) { certificateDates(cert) }
+        if connections && !sites.isEmpty {
+            let filtered = sites.filter { matches($0.name) || matches($0.certificate) }
+            filterBar(response.isp == true ? "Сайты ispmanager" : "Сайты приложения", count: filtered.count)
+            if response.isp != true && response.certbot != true {
+                notice("Для выпуска и продления нужен Certbot.", icon: "info.circle", color: colors.secondary)
+            }
+            if filtered.isEmpty { empty("Нет совпадений", symbol: "globe") }
+            ForEach(filtered) { site in
+                sslControls(site, response: response)
+            }
+        } else {
+            filterBar("Всего сертификатов", count: items.count)
+            if response.readOnly != false && response.warning?.isEmpty != false {
+                notice("Только просмотр", icon: "eye", color: colors.secondary)
+            }
+            if items.isEmpty {
+                empty(query.isEmpty ? "Сертификаты не найдены" : "Нет совпадений", symbol: "lock.shield")
+            }
+            ForEach(items) { cert in
+                let now = Date.now.timeIntervalSince1970
+                let expired = cert.expires <= now
+                let upcoming = cert.starts > now
+                let usedBy = (response.sites ?? []).filter {
+                    $0.certificate == cert.name && ($0.owner ?? "") == (cert.owner ?? "")
                 }
-                .font(.callout).foregroundStyle(colors.secondary)
+                card(cert.name, symbol: expired ? "exclamationmark.shield" : "seal",
+                     subtitle: cert.domains.isEmpty ? "Домены не указаны" : cert.domains.joined(separator: ", "),
+                     tint: expired ? colors.error : (upcoming ? colors.chartGold : colors.marker)) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 16) { certificateDates(cert) }.fixedSize()
+                        VStack(alignment: .leading, spacing: 6) { certificateDates(cert) }
+                    }
+                    .font(.callout).foregroundStyle(colors.secondary)
+                    if !usedBy.isEmpty {
+                        Label("В сайтах · " + usedBy.map(\.name).joined(separator: ", "), systemImage: "link")
+                            .font(.callout).foregroundStyle(colors.secondary).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func sslControls(_ site: HostingResponse.Site, response: HostingResponse) -> some View {
+        let owner = site.owner ?? ""
+        let isp = response.isp == true
+        let certs = response.choices(for: site.name, owner: owner)
+        let active = response.certificates?.first {
+            $0.name == site.certificate && ($0.owner ?? "") == owner && $0.selectable == true
+        }
+        let available = certs.filter { $0.name != site.certificate }
+        let linked = !site.certificate.isEmpty
+        let label = linked ? site.certificate : (site.tls ? "Привязка не определена" : "Сертификат не подключён")
+        card(site.name, symbol: linked ? "lock" : "lock.open", subtitle: label) {
+            if let active { certificateDates(active) }
+            if !linked && site.tls {
+                notice("Проверьте привязку в панели сервера.", icon: "info.circle", color: colors.secondary)
+            } else {
+                ActionRow {
+                    if let first = available.first {
+                        Button(linked ? "Заменить…" : "Подключить…", systemImage: "link") {
+                            form = .init(action: .attach, name: site.name, certificate: first.name,
+                                         isp: isp, owner: owner, previous: site.certificate, certificateID: first.id)
+                        }
+                    }
+                    if !linked && available.isEmpty && (isp || response.certbot == true) && (response.skipped ?? 0) == 0 {
+                        Button("Выпустить Let’s Encrypt…", systemImage: "plus") {
+                            form = .init(action: .issue, name: site.name, isp: isp, owner: owner)
+                        }
+                    }
+                    if let active, active.renewable == true && (isp || site.certificate == site.name) {
+                        Button("Продление…", systemImage: "arrow.clockwise") {
+                            form = .init(action: .renew, name: site.name, isp: isp, owner: owner,
+                                         previous: site.certificate, certificateID: active.id)
+                        }
+                    }
+                    if linked {
+                        Button("Отключить HTTPS…") {
+                            form = .init(action: .detach, name: site.name, isp: isp, owner: owner, previous: site.certificate)
+                        }
+                    }
+                }
             }
         }
     }
@@ -259,14 +377,15 @@ struct HostingView: View {
     }
 
     @ViewBuilder private func services(_ response: HostingResponse) -> some View {
-        let items = response.services ?? []
-        if items.isEmpty { empty("Службы веб-стека не обнаружены", symbol: "gearshape.2") }
+        let items = (response.services ?? []).filter { matches($0.name) }
+        filterBar("Службы веб-стека", count: items.count)
+        if items.isEmpty { empty(query.isEmpty ? "Службы веб-стека не обнаружены" : "Нет совпадений", symbol: "gearshape.2") }
         ForEach(items) { service in
             let running = service.state == "active"
             let stateName = ["active": "Работает", "inactive": "Остановлена", "failed": "Ошибка запуска"][service.state]
-            card(service.name, symbol: "gearshape.2", subtitle: "") {
+            card(service.name, symbol: "gearshape.2", subtitle: "", tint: service.state == "failed" ? colors.error : (running ? colors.success : colors.secondary)) {
                 state(stateName ?? service.state, on: running)
-                HStack {
+                ActionRow {
                     Button(running ? "Остановить…" : "Запустить…") {
                         form = .init(action: .control, name: service.name, verb: running ? "stop" : "start")
                     }
@@ -285,16 +404,19 @@ struct HostingView: View {
     }
 
     @ViewBuilder private func backups(_ response: HostingResponse) -> some View {
-        let items = response.backups ?? []
+        let items = (response.backups ?? []).filter { matches($0.source) || matches($0.time) }
+        filterBar("Сохранено на сервере", count: items.count)
+        if let skipped = response.skipped, skipped > 0 {
+            notice("Не удалось прочитать копии — \(skipped). Проверьте файлы описания.", icon: "exclamationmark.triangle", color: colors.chartGold)
+        }
         if items.isEmpty {
-            empty("Резервных копий пока нет", symbol: "archivebox")
-            Text("Здесь появятся архивы сайтов и дампы MySQL.").foregroundStyle(colors.secondary)
+            empty(query.isEmpty ? "Нет доступных копий" : "Нет совпадений", symbol: "archivebox")
         }
         ForEach(items) { backup in
             let site = backup.kind == "site"
             card(backup.source, symbol: site ? "globe" : "cylinder",
                  subtitle: (site ? "Файлы сайта" : "MySQL") + "  ·  " + backup.time + "  ·  " + bytes(backup.size)) {
-                HStack {
+                ActionRow {
                     fileButton(backup.path)
                     Button("Проверить") { read(.init(action: .verify, name: backup.name)) }
                     Button("Восстановить…") {
@@ -307,9 +429,21 @@ struct HostingView: View {
 
     private func filterBar(_ label: String, count: Int) -> some View {
         HStack {
-            Text(label + "  ·  " + String(count)).font(.callout.weight(.medium))
-            Spacer()
-            TextField("Поиск", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 190)
+            Text((query.isEmpty ? label : "Найдено") + "  ·  " + String(count))
+                .font(.callout.weight(.medium)).monospacedDigit()
+            Spacer(minLength: 8)
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                TextField("Поиск", text: $query).textFieldStyle(.plain)
+                    .foregroundStyle(colors.text)
+                if !query.isEmpty {
+                    Button("Очистить поиск", systemImage: "xmark.circle.fill") { query = "" }
+                        .labelStyle(.iconOnly).buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10).frame(minWidth: 110, maxWidth: 215, minHeight: 30)
+            .background(colors.panel, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(colors.border).allowsHitTesting(false))
         }
         .foregroundStyle(colors.secondary)
     }
@@ -344,13 +478,13 @@ struct HostingView: View {
         }.font(.caption.weight(.medium))
     }
 
-    private func card<Content: View>(_ title: String, symbol: String, subtitle: String,
+    private func card<Content: View>(_ title: String, symbol: String, subtitle: String, tint: Color? = nil,
                                      @ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .top, spacing: 13) {
             Image(systemName: symbol).font(.system(size: 17, weight: .medium))
-                .foregroundStyle(colors.marker)
+                .foregroundStyle(tint ?? colors.marker)
                 .frame(width: 36, height: 36)
-                .background(colors.selection, in: RoundedRectangle(cornerRadius: 10))
+                .background((tint ?? colors.marker).opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 9) {
                 Text(title).font(.system(size: 16, weight: .semibold)).textSelection(.enabled)
                 if !subtitle.isEmpty {
@@ -364,5 +498,38 @@ struct HostingView: View {
         }
         .padding(16)
         .background(DashboardPlate(colors: colors))
+    }
+}
+
+// The same action order is used with a narrow sidebar and at full window width.
+private struct ActionRow: Layout {
+    private let gap: CGFloat = 8
+
+    private func positions(_ subviews: Subviews, width: CGFloat) -> ([CGPoint], CGSize) {
+        var points = [CGPoint]()
+        var x: CGFloat = 0, y: CGFloat = 0, height: CGFloat = 0, used: CGFloat = 0
+        for child in subviews {
+            let size = child.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width {
+                y += height + gap
+                x = 0
+                height = 0
+            }
+            points.append(CGPoint(x: x, y: y))
+            height = max(height, size.height)
+            used = max(used, x + size.width)
+            x += size.width + gap
+        }
+        return (points, CGSize(width: used, height: y + height))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        positions(subviews, width: proposal.width ?? .infinity).1
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (point, child) in zip(positions(subviews, width: bounds.width).0, subviews) {
+            child.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+        }
     }
 }

@@ -1,4 +1,5 @@
 """Local regression checks. No real tools, credentials, SSH session or root access."""
+import io
 import json
 from pathlib import Path
 import secrets
@@ -57,6 +58,40 @@ class HostingTests(unittest.TestCase):
             self.assertRaises(panel.Problem, panel.handle, dict(action="createSite", name=name))
         self.assertFalse(panel.document_root(name).exists())
 
+    def test_new_site_can_be_retried_after_double_reload_failure(self):
+        name = "retry.example.test"
+        config = panel.config_path(name)
+        root = panel.document_root(name)
+        current = f"# configuration file {config}:"
+        with patch.object(panel, "nginx_dump", side_effect=["", current, "", current]), \
+                patch.object(panel, "control", side_effect=[panel.Problem("reload failed"),
+                                                         panel.Problem("rollback reload failed"), None]):
+            with self.assertRaisesRegex(panel.Problem, "Конфигурация возвращена"):
+                panel.handle(dict(action="createSite", name=name))
+            self.assertFalse(config.exists())
+            self.assertFalse(root.parent.exists())
+            panel.handle(dict(action="createSite", name=name))
+            self.assertTrue(panel.managed_site(name)["active"])
+            self.assertTrue((root / "index.html").is_file())
+
+    def test_rollback_keeps_changed_site_files(self):
+        name = "changed.example.test"
+        root = panel.document_root(name)
+
+        def fail_with_new_files():
+            if root.exists():
+                (root / "index.html").write_text("custom page")
+                (root / "other.txt").write_text("keep")
+                raise panel.Problem("configuration rejected")
+            return ""
+
+        with patch.object(panel, "nginx_dump", side_effect=fail_with_new_files), patch.object(panel, "control"):
+            with self.assertRaisesRegex(panel.Problem, "configuration rejected"):
+                panel.handle(dict(action="createSite", name=name))
+        self.assertFalse(panel.config_path(name).exists())
+        self.assertEqual((root / "index.html").read_text(), "custom page")
+        self.assertEqual((root / "other.txt").read_text(), "keep")
+
     def test_issue_requires_explicit_terms(self):
         request = dict(action="issue", name=self.domain, email="admin@example.test", terms=False)
         self.assertRaises(panel.Problem, panel.handle, request)
@@ -87,6 +122,56 @@ class HostingTests(unittest.TestCase):
                 self.assertEqual(sql.call_args.args[0], "GRANT ALL PRIVILEGES ON " + chr(96) + expected
                                  + chr(96) + ".* TO 'studio'@'localhost'")
 
+    def test_database_inventory_marks_unsupported_names(self):
+        rows = ["mysql\t1\t10", "app-db\t5\t202", "app_db\t0\t0", "A" * 65 + "\t1\t38"]
+        with patch.object(panel, "sql", return_value=rows) as sql:
+            items = panel.handle(dict(action="databases"))["databases"]
+            self.assertEqual([db["name"] for db in items], ["app-db", "app_db", "A" * 65])
+            self.assertEqual([db["actionable"] for db in items], [False, True, False])
+            self.assertEqual(items[0]["size"], 202)
+            for action in ("tables", "grant", "backup"):
+                with self.assertRaisesRegex(panel.Problem, "Имя базы"):
+                    panel.handle(dict(action=action, name="app-db", kind="database"))
+            sql.assert_called_once()
+            self.assertFalse(panel.BACKUPS.exists())
+
+    def test_backup_inventory_skips_only_invalid_manifests(self):
+        panel.BACKUPS.mkdir()
+        ready = panel.BACKUPS / "20261218-000000-123456abcdef"
+        ready.mkdir()
+        dump = ready / "database.sql"
+        dump.write_bytes(b"data")
+        meta = dict(kind="database", source="app", file=dump.name, digest=panel.digest(dump))
+        (ready / "manifest.json").write_text(json.dumps(meta))
+        broken = [None, [], {}, {**meta, "source": 4}, {**meta, "digest": "bad"}, {**meta, "digest": []},
+                  {k: v for k, v in meta.items() if k != "digest"}]
+        for i, bad in enumerate(broken, 1):
+            folder = panel.BACKUPS / f"20261218-00000{i}-123456abcdef"
+            folder.mkdir()
+            (folder / dump.name).write_bytes(b"data")
+            (folder / "manifest.json").write_text(json.dumps(bad))
+        (panel.BACKUPS / "restore-123").mkdir()
+        with patch.object(panel, "backup_store"):
+            result = panel.handle(dict(action="backups"))
+            self.assertEqual(result["skipped"], len(broken))
+            self.assertEqual([item["name"] for item in result["backups"]], [ready.name])
+            result = panel.handle(dict(action="verify", name=ready.name))
+            self.assertIn("SHA-256", result["message"])
+            with self.assertRaises(panel.Problem):
+                panel.handle(dict(action="restore", name=folder.name, target="copy"))
+            self.run_command.assert_not_called()
+
+    def test_verify_missing_backup_creates_no_folder_or_lock(self):
+        req = json.dumps(dict(action="verify", name="20261218-000000-123456abcdef")).encode()
+        with patch.dict(panel.os.environ), patch.object(panel.os, "umask"), \
+                patch.object(panel.os, "geteuid", return_value=0), \
+                patch.object(panel.sys, "stdin", buffer=io.BytesIO(req)), \
+                patch("builtins.open", side_effect=AssertionError("verify opened a lock")):
+            with self.assertRaises(panel.Problem):
+                panel.main()
+        self.assertFalse(panel.BACKUPS.exists())
+        self.assertEqual(panel.backup_list(), dict(backups=[], skipped=0))
+
     def test_corruption_prevents_restore(self):
         key = "20261218-000000-123456abcdef"
         folder = panel.BACKUPS / key
@@ -94,20 +179,39 @@ class HostingTests(unittest.TestCase):
         dump = folder / "database.sql"
         dump.write_bytes(b"original")
         (folder / "manifest.json").write_text(json.dumps(
-            dict(file=dump.name, kind="database", digest=panel.digest(dump))))
+            dict(file=dump.name, kind="database", source="app", digest=panel.digest(dump))))
         dump.write_bytes(b"changed")
         with patch.object(panel, "backup_store"):
-            self.assertRaises(panel.Problem, panel.handle, dict(action="restore", name=key, target="copy"))
+            with self.assertRaisesRegex(panel.Problem, "Контрольная сумма не совпала"):
+                panel.handle(dict(action="restore", name=key, target="copy"))
         self.run_command.assert_not_called()
 
     def test_journal_only_for_known_services(self):
         with patch.object(panel, "SYSTEMD", True), patch.object(panel, "service_names", return_value=["nginx"]):
+            self.run_command.return_value.returncode = 0
             self.run_command.return_value.stdout = "LoadState=loaded\nActiveState=active\n"
             self.assertEqual(panel.service_status("nginx"), "active")
             self.assertRaises(panel.Problem, panel.journal, "other")
             self.run_command.return_value.stdout = "line\n"
             self.assertEqual(panel.journal("nginx"), {"detail": "line\n"})
             self.assertEqual(self.run_command.call_args.args[0][:5], ["journalctl", "--no-pager", "-q", "-u", "nginx"])
+
+    def test_systemd_distinguishes_absent_units_from_read_errors(self):
+        missing = panel.subprocess.CompletedProcess([], 4, "LoadState=not-found\nActiveState=inactive\n")
+        running = panel.subprocess.CompletedProcess([], 0, "LoadState=loaded\nActiveState=active\n")
+        failed = panel.subprocess.CompletedProcess([], 1, "", "status unavailable")
+        with patch.object(panel, "SYSTEMD", True), \
+                patch.object(panel, "service_names", return_value=["nginx", "apache2", "mysql"]):
+            self.run_command.side_effect = [running, missing, failed]
+            result = panel.services()
+            self.assertEqual(result["services"], [dict(name="nginx", state="active")])
+            self.assertIn("mysql", result["warning"])
+            self.assertNotIn("apache2", result["warning"])
+            self.run_command.side_effect = [missing] * 3
+            self.assertEqual(panel.services()["services"], [])
+            self.run_command.side_effect = [failed] * 3
+            with self.assertRaisesRegex(panel.Problem, "служб"):
+                panel.services()
 
 
 class SiteInventoryTests(unittest.TestCase):

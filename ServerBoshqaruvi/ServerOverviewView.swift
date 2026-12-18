@@ -41,6 +41,7 @@ struct ServerWorkspaceView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var section: Section = .overview
+    @State private var sslTarget = ""
     @State private var sidebarVisible = true
     @State private var showLogin = false
     @State private var transferToCancel: String?
@@ -77,12 +78,15 @@ struct ServerWorkspaceView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if let page = section.page, let session, let files {
                         HostingView(page: page, server: server, connection: session, filesBusy: files.busy,
-                                    changing: $changing) { path in
+                                    sslTarget: sslTarget, changing: $changing) { path in
                             guard !files.busy else { return }
                             files.browse(path)
                             section = .files
-                        } navigate: { action in
-                            if let target = Section.allCases.first(where: { $0.page == action }) { section = target }
+                        } navigate: { action, domain in
+                            if let target = Section.allCases.first(where: { $0.page == action }) {
+                                sslTarget = domain
+                                section = target
+                            }
                         }
                         .id(page)
                         .padding(compact ? 16 : 24)
@@ -210,13 +214,14 @@ struct ServerWorkspaceView: View {
                 }
                 .foregroundStyle(palette.text)
                 .padding(.horizontal, 8).padding(.vertical, 9)
-                .help(server.endpoint)
+                .help(server.name + "\n" + server.endpoint)
                 Divider().padding(.bottom, 6)
                 ForEach(Section.allCases) { item in
                     if item == .backups {
                         Divider().padding(.vertical, 7)
                     }
                     Button {
+                        sslTarget = ""
                         section = item
                         if item == .overview { refresh() }
                     } label: {
@@ -254,18 +259,28 @@ struct ServerWorkspaceView: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Обзор").font(.system(size: 32, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text("Обзор").font(.system(size: 29, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     if let overview {
-                        Text(overview.os + " · " + uptime(overview.uptime))
+                        let description = overview.os + " · " + uptime(overview.uptime)
+                        Text(verbatim: description)
                             .foregroundStyle(palette.secondary)
+                            .lineLimit(2).help(description)
                     }
                 }
                 Spacer(minLength: 4)
-                if session != nil {
-                    Button("Обновить", systemImage: "arrow.clockwise", action: refresh)
-                        .buttonStyle(DashboardActionStyle(colors: palette))
-                        .disabled(refreshTask != nil)
+                VStack(alignment: .trailing, spacing: 7) {
+                    if session != nil {
+                        Button("Обновить", systemImage: "arrow.clockwise", action: refresh)
+                            .buttonStyle(DashboardActionStyle(colors: palette))
+                            .disabled(refreshTask != nil)
+                    }
+                    if let overview {
+                        Text("Обновлено " + overview.fetchedAt.formatted(date: .omitted, time: .standard))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(palette.secondary)
+                    }
                 }
+                .fixedSize()
             }
             if session == nil {
                 Label("Соединение прервано", systemImage: "wifi.slash")
@@ -283,7 +298,7 @@ struct ServerWorkspaceView: View {
             }
             if let overview {
                 metrics(overview, width: width)
-                LoadHistory(samples: history, colors: palette)
+                LoadHistory(samples: history, colors: palette, automaticUpdates: session != nil)
                 if width >= 740 {
                     HStack(alignment: .top, spacing: 12) {
                         processes(overview)
@@ -293,10 +308,6 @@ struct ServerWorkspaceView: View {
                     processes(overview)
                     disks(overview)
                 }
-                Text("Обновлено " + overview.fetchedAt.formatted(date: .omitted, time: .standard)
-                     + (session == nil ? "" : "   ·   Интервал 15 с"))
-                    .font(.caption)
-                    .foregroundStyle(palette.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -434,8 +445,10 @@ struct ServerWorkspaceView: View {
                     Text(bytes(disk.used) + " / " + bytes(disk.total)).monospacedDigit()
                         .font(.callout)
                         .lineLimit(1).minimumScaleFactor(0.8)
+                        .layoutPriority(1)
                 }
-                .padding(.vertical, 2)
+                .frame(minHeight: 22)
+                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -449,15 +462,12 @@ struct ServerWorkspaceView: View {
                 HStack {
                     Text(service.rawValue)
                     Spacer()
-                    HStack(spacing: 5) {
-                        Circle().fill(found ? palette.success : palette.secondary.opacity(0.64))
-                            .frame(width: 5, height: 5)
-                            .accessibilityHidden(true)
-                        Text(found ? "Обнаружен" : "Не найден")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(found ? palette.success : palette.secondary)
+                    Label(found ? "Обнаружен" : "Не найден", systemImage: found ? "checkmark.circle" : "minus.circle")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(found ? palette.success : palette.secondary)
                 }
+                .frame(minHeight: 22)
+                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -525,6 +535,7 @@ struct ServerWorkspaceView: View {
         files = nil
         session?.close()
         session = nil
+        sslTarget = ""
         section = .overview
     }
 
@@ -543,15 +554,23 @@ struct ServerWorkspaceView: View {
 private struct LoadHistory: View {
     let samples: [ServerOverview]
     let colors: DashboardColors
+    let automaticUpdates: Bool
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateLines
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Динамика нагрузки").font(.headline)
+                Text("Динамика нагрузки").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 ForEach(0..<3, id: \.self) { index in
                     HStack(spacing: 5) {
-                        Capsule().fill(series[index]).frame(width: 14, height: 3)
+                        Path { line in
+                            line.move(to: CGPoint(x: 1, y: 2))
+                            line.addLine(to: CGPoint(x: 19, y: 2))
+                        }
+                        .stroke(series[index], style: stroke(index))
+                        .frame(width: 20, height: 4)
+                        .accessibilityHidden(true)
                         Text(["1 мин", "5 мин", "15 мин"][index]).font(.caption)
                     }
                 }
@@ -577,25 +596,45 @@ private struct LoadHistory: View {
                         for index in [2, 1, 0] {
                             var line = Path()
                             var end = CGPoint.zero
-                            for sample in samples {
+                            for (offset, sample) in samples.enumerated() {
                                 let seconds = sample.fetchedAt.timeIntervalSince(first.fetchedAt)
                                 end = CGPoint(x: 4 + seconds / interval * (size.width - 8),
                                               y: 4 + height * (1 - sample.load[index] / maxLoad))
-                                if line.isEmpty { line.move(to: end) } else { line.addLine(to: end) }
+                                if offset == 0 { line.move(to: end) } else { line.addLine(to: end) }
                             }
-                            context.stroke(line, with: .color(series[index]), lineWidth: index == 0 ? 2.2 : 1.5)
+                            if index == 0 && samples.count > 1 {
+                                var area = line
+                                area.addLine(to: CGPoint(x: end.x, y: height + 4))
+                                area.addLine(to: CGPoint(x: 4, y: height + 4))
+                                area.closeSubpath()
+                                context.fill(area, with: .linearGradient(
+                                    Gradient(colors: [colors.marker.opacity(0.17), .clear]),
+                                    startPoint: CGPoint(x: 0, y: area.boundingRect.minY),
+                                    endPoint: CGPoint(x: 0, y: size.height)))
+                            }
+                            context.stroke(line, with: .color(series[index]), style: stroke(index))
                             context.fill(Path(ellipseIn: CGRect(x: end.x-3, y: end.y-3, width: 6, height: 6)),
                                          with: .color(series[index]))
                         }
                     }
                     .accessibilityLabel("История нагрузки за текущий сеанс. Замеров " + String(samples.count))
+                    .accessibilityValue(zip([1, 5, 15], last.load).map { minute, value in
+                        "\(minute) мин " + value.formatted(.number.precision(.fractionLength(2)))
+                    }.joined(separator: ", "))
                 }
                 .frame(height: 92)
                 HStack {
-                    Text(first.fetchedAt, style: .time)
+                    Text(first.fetchedAt.formatted(date: .omitted, time: .standard))
                     Spacer()
-                    if samples.count == 1 { Text("Первый замер") }
-                    else { Text(last.fetchedAt.formatted(date: .omitted, time: .standard)) }
+                    if samples.count == 1 {
+                        Text("Первый замер")
+                    } else {
+                        if automaticUpdates {
+                            Text("Интервал 15 с")
+                            Spacer()
+                        }
+                        Text(last.fetchedAt.formatted(date: .omitted, time: .standard))
+                    }
                 }
                 .font(.caption.monospacedDigit()).foregroundStyle(colors.secondary)
             }
@@ -605,6 +644,15 @@ private struct LoadHistory: View {
     }
 
     private var series: [Color] { [colors.marker, colors.chartBlue, colors.chartGold] }
+
+    private func stroke(_ index: Int) -> StrokeStyle {
+        let dash: [CGFloat] = switch index {
+        case 1 where differentiateLines: [6, 4]
+        case 2 where differentiateLines: [1, 4]
+        default: []
+        }
+        return StrokeStyle(lineWidth: index == 0 ? 2.2 : 1.6, lineCap: .round, lineJoin: .round, dash: dash)
+    }
 }
 
 private struct CapacityDial: View {

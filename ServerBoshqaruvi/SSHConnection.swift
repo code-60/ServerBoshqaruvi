@@ -124,7 +124,7 @@ struct SSHConnection: Sendable {
         guard let response = try? JSONDecoder().decode(HostingResponse.self, from: Data(output.utf8)) else {
             throw SSHFailure.panelUnavailable
         }
-        if let error = response.error { throw HostingError(message: error) }
+        if let error = response.error { throw HostingError(message: error, unconfirmed: response.unconfirmed == true) }
         return response
     }
 

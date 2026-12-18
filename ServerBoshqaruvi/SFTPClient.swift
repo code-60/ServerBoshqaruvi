@@ -109,7 +109,10 @@ struct SFTPClient: Sendable {
         replacing: Bool,
         progress: @Sendable (UInt64, UInt64) async -> Void
     ) async throws {
-        let sourceInfo = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        // The same URL can be selected again after an edit, or reused after a replacement prompt.
+        var currentSource = source
+        currentSource.removeAllCachedResourceValues()
+        let sourceInfo = try currentSource.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard sourceInfo.isRegularFile == true, let size = sourceInfo.fileSize, size >= 0 else {
             throw SFTPError.unsupportedFile
         }
