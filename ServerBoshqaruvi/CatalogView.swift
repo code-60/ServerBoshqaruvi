@@ -399,12 +399,15 @@ struct CatalogView: View {
         case .delete(let server):
             Alert(
                 title: Text("Удалить сервер из каталога?"),
-                message: Text(server.name),
+                message: Text(server.name + "\nСохранённый пароль будет забыт на этом Mac. Копии файла больше не откроются."),
                 primaryButton: .destructive(Text("Удалить")) {
-                    do {
-                        try catalog.remove(server.id)
-                    } catch {
-                        self.alert = .message("Не удалось удалить сервер", error.localizedDescription)
+                    Task {
+                        do {
+                            try await SSHPasswordFile.local.forget(id: server.id)
+                            try catalog.remove(server.id)
+                        } catch {
+                            self.alert = .message("Не удалось удалить сервер", error.localizedDescription)
+                        }
                     }
                 },
                 secondaryButton: .cancel(Text("Отмена"))

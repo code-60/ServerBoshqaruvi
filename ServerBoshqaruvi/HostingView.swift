@@ -19,6 +19,9 @@ struct HostingView: View {
     @State private var detail: Detail?
     @State private var query = ""
     @State private var connections = false
+    @State private var migration: HostingResponse.Site?
+    @State private var siteFilter = SiteMigrationFilter.all
+    @State private var exclusions: Set<String> = []
 
     private struct Detail: Identifiable {
         let id: String
@@ -96,6 +99,9 @@ struct HostingView: View {
             query = target
             connections = !target.isEmpty
         }
+        .sheet(item: $migration, onDismiss: reloadExclusions) { site in
+            SiteMigrationView(server: server, selected: site, connection: connection)
+        }
         .sheet(item: $form) { command in
             HostingForm(request: command, server: server, data: data, connection: connection,
                         changing: $changing) { response in
@@ -132,6 +138,7 @@ struct HostingView: View {
         }
         do {
             data = try await connection.manage(HostingRequest(action: page))
+            if page == .sites { reloadExclusions() }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -156,16 +163,37 @@ struct HostingView: View {
         }
     }
 
+    private func reloadExclusions() {
+        let external = data?.readOnly == true ? data?.sites ?? [] : []
+        exclusions = Set(external.compactMap { site in
+            !site.managed && UserDefaults.standard.bool(forKey: server.migrationExclusionKey(site)) ? site.name : nil
+        })
+        if exclusions.isEmpty { siteFilter = .all }
+    }
+
     @ViewBuilder private func sites(_ response: HostingResponse) -> some View {
         let all = response.sites ?? []
-        let items = all.filter { matches($0.name) || matches($0.path) || $0.aliases.contains(where: matches) }
-        filterBar(query.isEmpty ? "Всего сайтов" : "Найдено", count: items.count)
+        let items = all.filter {
+            siteFilter.matches($0, exclusions: exclusions)
+                && (matches($0.name) || matches($0.path) || $0.aliases.contains(where: matches))
+        }
+        if !exclusions.isEmpty {
+            Picker("Очередь переноса", selection: $siteFilter) {
+                ForEach(SiteMigrationFilter.allCases, id: \.self) { filter in
+                    let count = all.filter { filter.matches($0, exclusions: exclusions) }.count
+                    Text(filter.rawValue + " · " + String(count)).tag(filter)
+                }
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 410)
+        }
+        filterBar(siteFilter == .all ? "Всего сайтов" : siteFilter.rawValue, count: items.count)
         if let skipped = response.skipped, skipped > 0 {
             notice("Пропущено конфигураций — \(skipped). Список может быть неполным.",
                    icon: "exclamationmark.triangle", color: colors.chartGold)
         }
         if items.isEmpty {
-            empty(query.isEmpty ? "Сайты не найдены" : "Нет совпадений", symbol: "globe")
+            empty(query.isEmpty ? (siteFilter == .queued ? "Очередь пуста" : "Сайты не найдены") : "Нет совпадений",
+                  symbol: "globe")
         }
         ForEach(items) { site in
             card(site.name, symbol: "globe", subtitle: site.path.isEmpty ? "Каталог не определён" : site.path) {
@@ -178,7 +206,9 @@ struct HostingView: View {
                     VStack(alignment: .leading, spacing: 7) { siteDetails(site) }
                 }
                 .font(.callout).foregroundStyle(colors.secondary)
-                if response.readOnly == false {
+                if response.readOnly == true && !site.managed {
+                    migrationActions(site)
+                } else if response.readOnly == false {
                     ActionRow {
                         if !site.path.isEmpty { fileButton(site.path) }
                         if site.managed {
@@ -194,6 +224,25 @@ struct HostingView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private func migrationActions(_ site: HostingResponse.Site) -> some View {
+        let excluded = exclusions.contains(site.name)
+        if excluded {
+            Label("Исключён из переноса на этом Mac", systemImage: "minus.circle")
+                .font(.callout).foregroundStyle(colors.secondary)
+        }
+        ActionRow {
+            Button("Подготовка переноса…", systemImage: "list.clipboard") { migration = site }
+                .accessibilityLabel("Подготовка переноса " + site.name)
+            if excluded {
+                Button("Вернуть в очередь", systemImage: "arrow.uturn.backward") {
+                    UserDefaults.standard.removeObject(forKey: server.migrationExclusionKey(site))
+                    reloadExclusions()
+                }
+                .help("Вернуть сайт в очередь на этом Mac. Настройки сервера сохранятся без изменений.")
             }
         }
     }

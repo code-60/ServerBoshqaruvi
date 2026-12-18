@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct HostingError: LocalizedError {
@@ -70,7 +71,7 @@ struct HostingRequest: Encodable, Identifiable, Sendable {
 }
 
 struct HostingResponse: Decodable, Sendable {
-    struct Site: Decodable, Identifiable {
+    struct Site: Decodable, Identifiable, Equatable {
         let name, engine, path, mode, certificate: String
         let active, managed, tls: Bool
         let aliases: [String]
@@ -105,10 +106,12 @@ struct HostingResponse: Decodable, Sendable {
         var period: String { Self.dateLabel(starts) + " — " + Self.dateLabel(expires) }
 
         func covers(_ host: String) -> Bool {
-            domains.contains { name in
-                name == host || (name.hasPrefix("*.") && host.contains(".")
-                    && name.dropFirst(2) == host.drop(while: { $0 != "." }).dropFirst())
-            }
+            domains.contains { Self.matches($0, host) }
+        }
+
+        static func matches(_ name: String, _ host: String) -> Bool {
+            name == host || (name.hasPrefix("*.") && host.contains(".")
+                && name.dropFirst(2) == host.drop(while: { $0 != "." }).dropFirst())
         }
 
         private static func dateLabel(_ value: TimeInterval) -> String {
@@ -155,5 +158,120 @@ struct HostingResponse: Decodable, Sendable {
             $0.selectable == true && $0.covers(name)
                 && $0.starts <= now && $0.expires > now
         }
+    }
+}
+
+enum SiteMigrationFilter: String, CaseIterable {
+    case all = "Все"
+    case queued = "В очереди"
+    case excluded = "Исключены"
+
+    func matches(_ site: HostingResponse.Site, exclusions: Set<String>) -> Bool {
+        switch self {
+        case .all: true
+        case .queued: !site.managed && !exclusions.contains(site.name)
+        case .excluded: !site.managed && exclusions.contains(site.name)
+        }
+    }
+}
+
+/// A comparison of two read-only inventories. It never grants permission to write.
+struct SiteMigrationReport {
+    typealias Site = HostingResponse.Site
+    typealias Certificate = HostingResponse.Certificate
+
+    enum Issue: String {
+        case incomplete = "Часть файлов или конфигураций пропущена. Сверьте оба списка полностью."
+        case ownership = "Изменился режим управления. Обновите раздел «Сайты»."
+        case changed = "Карточка устарела. Закройте сверку и обновите раздел «Сайты»."
+        case inconsistent = "Данные виртуального хоста в списках сайтов и SSL расходятся."
+        case ambiguous = "Не удалось однозначно определить виртуальный хост в обоих списках."
+        case names = "Имена сайта пересекаются с другим виртуальным хостом."
+        case path = "Не удалось определить корневой каталог сайта."
+        case sharedRoot = "Другой виртуальный хост использует тот же каталог."
+        case engine = "Связка Nginx и Apache не подтверждена."
+        case php = "Обработчик PHP не определён."
+        case binding = "Для пилота нужна подтверждённая привязка одного выпуска SSL."
+        case expiry = "Срок по данным сайта неизвестен или не совпадает с привязкой SSL."
+        case shared = "Выпуск связан с другими сайтами. Проверьте совместное продление."
+        case coverage = "Сертификат не покрывает все имена сайта."
+        case validity = "Срок действия привязанного выпуска ещё не начался или уже истёк."
+        case additional = "Есть другие выпуски для этих имён. Выясните, где они используются и продлеваются."
+    }
+
+    let checkedAt: Date
+    let site: Site?
+    let linked: [Certificate]
+    let additional: [Certificate]
+    let issues: [Issue]
+
+    static func exclusionKey(serverID: UUID, endpoint: String, site: String) -> String {
+        let identity = [serverID.uuidString, endpoint.lowercased(), site.lowercased()].joined(separator: "\0")
+        let digest = SHA256.hash(data: Data(identity.utf8))
+        return "SiteMigration.excluded." + Data(digest).base64EncodedString()
+    }
+
+    init(selected: Site, sites: HostingResponse, certificates: HostingResponse, now: Date = .now) {
+        checkedAt = now
+        var problems: [Issue] = []
+        if sites.skipped != 0 || certificates.skipped != 0 || certificates.certificates == nil
+            || sites.sites == nil || certificates.sites == nil {
+            problems.append(.incomplete)
+        }
+        let hosts = sites.sites ?? []
+        let sslHosts = certificates.sites ?? []
+        let current = hosts.filter { $0.name == selected.name }
+        let fromSSL = sslHosts.filter { $0.name == selected.name }
+        let fresh = current.count == 1 ? current.first : nil
+        site = fresh
+        if sites.readOnly != true || certificates.readOnly != true || selected.managed
+            || (current + fromSSL).contains(where: \.managed) {
+            problems.append(.ownership)
+        }
+        if fresh != selected { problems.append(.changed) }
+        if let fresh, fromSSL.count == 1, let other = fromSSL.first {
+            // The SSL inventory does not resolve PHP pools or calculate the site's minimum expiry.
+            if fresh.id != other.id || fresh.aliases != other.aliases || fresh.tls != other.tls
+                || (!other.mode.isEmpty && other.mode != fresh.mode) {
+                problems.append(.inconsistent)
+            }
+        } else {
+            problems.append(.ambiguous)
+        }
+
+        let target = fresh ?? selected
+        let names = [target.name] + target.aliases
+        let peers = (hosts + sslHosts).filter { $0.name != target.name }
+        if peers.contains(where: { peer in
+            ([peer.name] + peer.aliases).contains { other in
+                names.contains { Certificate.matches($0, other) || Certificate.matches(other, $0) }
+            }
+        }) {
+            problems.append(.names)
+        }
+        if !target.path.hasPrefix("/") || target.path == "/" {
+            problems.append(.path)
+        } else if peers.contains(where: { $0.path == target.path }) {
+            problems.append(.sharedRoot)
+        }
+        let engines = target.engine.components(separatedBy: " + ")
+        if !engines.contains("Nginx") || !engines.contains("Apache") { problems.append(.engine) }
+        if target.mode.isEmpty { problems.append(.php) }
+
+        let all = certificates.certificates ?? []
+        linked = all.filter { $0.linkedSites.contains(target.name) }
+        additional = all.filter { cert in
+            !cert.linkedSites.contains(target.name) && names.contains(where: cert.covers)
+        }
+        if !target.tls || linked.count != 1 { problems.append(.binding) }
+        if target.expires == nil || target.expires != linked.map(\.expires).min() { problems.append(.expiry) }
+        if linked.contains(where: { $0.linkedSites.contains(where: { $0 != target.name }) }) {
+            problems.append(.shared)
+        }
+        if linked.contains(where: { cert in !names.allSatisfy(cert.covers) }) { problems.append(.coverage) }
+        let timestamp = now.timeIntervalSince1970
+        if linked.contains(where: { $0.starts > timestamp || $0.expires <= timestamp }) { problems.append(.validity) }
+        if !additional.isEmpty { problems.append(.additional) }
+        issues = problems
     }
 }
