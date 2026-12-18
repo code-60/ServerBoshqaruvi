@@ -108,5 +108,80 @@ struct SiteMigrationTests {
         reopened.set(false, forKey: key)
         precondition(!reopened.bool(forKey: key))
         print("Passed \(count) migration comparisons, queue filters (8/7/1), local persistence and isolation.")
+        try checkManagedSites()
+    }
+
+    static func checkManagedSites() throws {
+        let host = "store.example.test"
+        let alias = "www." + host
+        let now = Date.now.timeIntervalSince1970
+        let owned: Object = [
+            "name": host, "aliases": [alias], "engine": "Nginx", "path": "/var/www/shop",
+            "mode": "", "active": false, "managed": true, "spa": true, "tls": true, "certificate": host
+        ]
+        func decode(_ fields: Object) throws -> HostingResponse {
+            try JSONDecoder().decode(HostingResponse.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        func cert(_ label: String, _ domains: [String], expires: Double? = nil) -> Object {
+            ["name": label, "domains": domains, "linkedSites": [host], "id": "id-" + label,
+             "starts": now - 5000, "expires": expires ?? (now + 5000), "selectable": true]
+        }
+        let certs = [cert(host, [host, alias]), cert("partial", [host]), cert("alias", [alias]),
+                     cert("wildcard", [host, "*." + host]), cert("wrong", ["*.example.test"]),
+                     cert("expired", [host, alias], expires: now - 100)]
+        let inventory = try decode(["readOnly": false, "sites": [owned], "certificates": certs])
+        let site = inventory.sslSites[0]
+        precondition(site.hasWWW && site.usesSPA && site.phpLabel.contains("SPA"))
+        precondition(inventory.choices(for: host).map(\.name) == [host, "wildcard"])
+        precondition(inventory.choices(for: alias).isEmpty)
+        let external = try decode(["readOnly": true, "sites": [owned], "certificates": certs])
+        precondition(external.sslSites.isEmpty && external.choices(for: host).isEmpty)
+        let create = HostingRequest(action: .createSite, name: host)
+        precondition(!create.www && !create.spa)
+        let configured = site.editRequest
+        precondition(configured.www && configured.spa && !configured.active)
+        precondition(inventory.siteConflict(configured) == nil && inventory.siteConflict(create) != nil)
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(configured)) as! Object
+        precondition(encoded["www"] as? Bool == true && encoded["spa"] as? Bool == true)
+        var php = configured
+        php.mode = "8.3"
+        precondition(!php.spa && php.www)
+        php.mode = ""
+        precondition(!php.spa)
+        let active = inventory.choices(for: host)[0]
+        for action in [HostingRequest.Action.attach, .issue, .renew, .detach] {
+            let request = site.tlsRequest(action, selected: action == .attach || action == .renew ? active : nil)
+            precondition(request.www && request.spa && request.previous == host)
+            if action == .attach { precondition(request.certificate == host && request.certificateID == active.id) }
+        }
+        var old = owned
+        old["aliases"] = []
+        old.removeValue(forKey: "spa")
+        let single = try decode(["readOnly": false, "sites": [old], "certificates": certs])
+        let legacy = single.sslSites[0]
+        precondition(!legacy.editRequest.www && !legacy.editRequest.spa)
+        precondition(single.wwwCertificateProblem(for: legacy) == nil)
+        let partial = try decode(["readOnly": false, "sites": [old], "certificates": [cert(host, [host])]])
+        precondition(partial.wwwCertificateProblem(for: legacy)?.contains(alias) == true)
+        let expired = try decode(["readOnly": false, "sites": [old], "certificates": [cert(host, [host, alias], expires: now - 5)]])
+        precondition(expired.wwwCertificateProblem(for: legacy) != nil)
+        precondition(inventory.wwwCertificateProblem(for: legacy) != nil)
+        var collision = old
+        collision["name"] = alias
+        let overlap = try decode(["readOnly": false, "sites": [old, collision]])
+        precondition(overlap.siteConflict(configured) != nil)
+        var removed = configured
+        removed.www = false
+        precondition(overlap.siteConflict(removed) == nil)
+        precondition(!HostingRequest(action: .createSite, name: " WWW.example.test ", www: true).allowsWWW)
+        let prefix = String(repeating: String(repeating: "a", count: 60) + ".", count: 4)
+        precondition(HostingRequest(action: .createSite, name: prefix + "abcde", www: true).allowsWWW)
+        precondition(!HostingRequest(action: .createSite, name: prefix + "abcdef", www: true).allowsWWW)
+        let backup: Object = ["name": "backup", "path": "/tmp/demo", "kind": "site", "source": host, "size": 84]
+        let current = backup.merging(["metadata": true]) { _, new in new }
+        let legacyBackup = backup.merging(["metadata": false]) { _, new in new }
+        let backups = try decode(["backups": [current, legacyBackup, backup]])
+        precondition(backups.backups?.map(\.hasMetadata) == [true, false, false])
+        print("Passed site settings, www and SPA persistence, TLS name coverage, backup version checks.")
     }
 }

@@ -16,8 +16,12 @@ struct HostingRequest: Encodable, Identifiable, Sendable {
 
     let action: Action
     var name = ""
-    var mode = ""
+    var mode = "" {
+        didSet { if !mode.isEmpty { spa = false } }
+    }
     var active = true
+    var www = false
+    var spa = false
     var kind = ""
     var verb = ""
     var certificate = ""
@@ -30,6 +34,9 @@ struct HostingRequest: Encodable, Identifiable, Sendable {
     var certificateID = ""
 
     var id: String { action.rawValue + name + verb }
+    var domain: String { name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    var wwwDomain: String { "www." + domain }
+    var allowsWWW: Bool { !domain.hasPrefix("www.") && wwwDomain.utf8.count <= 253 }
 
     var timeout: Int64 {
         switch action {
@@ -75,10 +82,25 @@ struct HostingResponse: Decodable, Sendable {
         let name, engine, path, mode, certificate: String
         let active, managed, tls: Bool
         let aliases: [String]
+        let spa: Bool?
         let expires: TimeInterval?
         var id: String { [engine, name, path, String(managed)].joined(separator: "\n") }
+        var names: [String] { [name] + aliases }
+        var hasWWW: Bool { aliases.contains("www." + name) }
+        var usesSPA: Bool { managed && mode.isEmpty && spa == true }
+        var editRequest: HostingRequest {
+            HostingRequest(action: .editSite, name: name, mode: mode, active: active, www: hasWWW, spa: usesSPA)
+        }
+
+        func tlsRequest(_ action: HostingRequest.Action, selected: Certificate? = nil) -> HostingRequest {
+            HostingRequest(action: action, name: name, www: hasWWW, spa: usesSPA,
+                           certificate: action == .attach ? selected?.name ?? "" : "",
+                           previous: certificate, certificateID: selected?.id ?? "")
+        }
+
         var phpLabel: String {
             if !mode.isEmpty { return "PHP " + mode }
+            if usesSPA { return "Статика · SPA" }
             return managed ? "Статика" : "PHP не определён"
         }
         var sslLabel: String {
@@ -109,6 +131,10 @@ struct HostingResponse: Decodable, Sendable {
             domains.contains { Self.matches($0, host) }
         }
 
+        func missingNames(for site: Site) -> [String] {
+            site.names.filter { !covers($0) }
+        }
+
         static func matches(_ name: String, _ host: String) -> Bool {
             name == host || (name.hasPrefix("*.") && host.contains(".")
                 && name.dropFirst(2) == host.drop(while: { $0 != "." }).dropFirst())
@@ -126,7 +152,9 @@ struct HostingResponse: Decodable, Sendable {
     struct Backup: Decodable, Identifiable {
         let name, path, kind, source: String
         let size: Int64
+        let metadata: Bool?
         var id: String { name }
+        var hasMetadata: Bool { kind == "site" && metadata == true }
         var time: String {
             let parser = DateFormatter()
             parser.locale = Locale(identifier: "en_US_POSIX")
@@ -153,11 +181,50 @@ struct HostingResponse: Decodable, Sendable {
     }
 
     func choices(for name: String) -> [Certificate] {
+        guard let site = sslSites.first(where: { $0.name == name }) else { return [] }
         let now = Date.now.timeIntervalSince1970
         return (certificates ?? []).filter {
-            $0.selectable == true && $0.covers(name)
+            $0.selectable == true && $0.missingNames(for: site).isEmpty
                 && $0.starts <= now && $0.expires > now
         }
+    }
+
+    func siteConflict(_ request: HostingRequest) -> String? {
+        guard !request.domain.isEmpty else { return nil }
+        if request.www && !request.allowsWWW {
+            return "Укажите основной домен без www. Длина имени вместе с www. ограничена 253 символами."
+        }
+        let proposed = (request.action == .createSite ? [request.domain] : [])
+            + (request.www ? [request.wwwDomain] : [])
+        for site in sites ?? [] {
+            if request.action == .editSite && site.managed && site.name == request.domain { continue }
+            if let conflict = proposed.first(where: { name in
+                site.names.contains { Certificate.matches($0, name) }
+            }) {
+                return "Имя \(conflict) уже использует сайт \(site.name)."
+            }
+        }
+        return nil
+    }
+
+    func wwwCertificateProblem(for site: Site) -> String? {
+        guard site.tls, !site.certificate.isEmpty,
+              let fresh = sslSites.first(where: { $0.name == site.name && $0.tls }),
+              fresh.certificate == site.certificate, fresh.aliases == site.aliases,
+              let active = certificates?.first(where: {
+                  $0.name == site.certificate && $0.linkedSites.contains(site.name)
+              }) else {
+            return "Не удалось подтвердить привязку SSL. Обновите списки сайтов и сертификатов."
+        }
+        let now = Date.now.timeIntervalSince1970
+        guard active.starts <= now && active.expires > now else {
+            return "Проверьте срок действия сертификата в разделе SSL перед добавлением www."
+        }
+        let missing = (site.names + ["www." + site.name]).filter { !active.covers($0) }
+        guard missing.isEmpty else {
+            return "Сертификат не покрывает \(missing.joined(separator: ", ")). Сначала подключите сертификат на оба имени в разделе SSL."
+        }
+        return nil
     }
 }
 

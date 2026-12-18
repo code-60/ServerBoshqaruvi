@@ -15,6 +15,9 @@ struct HostingForm: View {
     @State private var sources: [Source] = []
     @State private var loadingSources = false
     @State private var sourceID = ""
+    @State private var wwwCheck = WWWCheck.loading
+
+    private enum WWWCheck { case loading, covered, failed(String) }
 
     private struct Source: Identifiable {
         let name: String
@@ -43,6 +46,10 @@ struct HostingForm: View {
                     if ![.createDatabase, .createSite].contains(request.action) && !choosingSource {
                         Text(request.name).font(.headline.monospaced()).textSelection(.enabled)
                     }
+                    if let tlsSite, !tlsSite.aliases.isEmpty {
+                        Text("Псевдонимы · " + tlsSite.aliases.joined(separator: ", "))
+                            .font(.callout).textSelection(.enabled)
+                    }
                     if !request.previous.isEmpty {
                         Text("Текущий сертификат · " + request.previous).font(.callout).foregroundStyle(.secondary)
                     }
@@ -54,7 +61,7 @@ struct HostingForm: View {
                 .padding(3)
                 .disabled(changing || hasSubmitted)
             }
-            .frame(maxHeight: 200)
+            .frame(maxHeight: [.createSite, .editSite, .attach, .issue].contains(request.action) ? 256 : 200)
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -78,17 +85,47 @@ struct HostingForm: View {
             guard choosingSource else { return }
             await loadSources()
         }
+        .task(id: secureWWWTarget?.id) {
+            wwwCheck = .loading
+            guard let site = secureWWWTarget else { return }
+            do {
+                let ssl = try await connection.manage(.init(action: .certificates))
+                try Task.checkCancellation()
+                if let issue = ssl.wwwCertificateProblem(for: site) {
+                    wwwCheck = .failed(issue)
+                } else {
+                    wwwCheck = .covered
+                }
+            } catch {
+                if !Task.isCancelled { wwwCheck = .failed(error.localizedDescription) }
+            }
+        }
+    }
+
+    private var tlsSite: HostingResponse.Site? {
+        guard [.attach, .issue, .renew, .detach].contains(request.action) else { return nil }
+        return data?.sslSites.first { $0.name == request.name }
+    }
+
+    private var secureWWWTarget: HostingResponse.Site? {
+        guard request.action == .editSite, request.www, request.allowsWWW else { return nil }
+        return data?.sites?.first { $0.managed && $0.name == request.name && $0.tls && !$0.hasWWW }
     }
 
     private var valid: Bool {
         switch request.action {
-        case .createSite, .createDatabase: !request.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .grant: !request.user.isEmpty && request.password.count >= 12
-        case .issue: request.terms && request.email.contains("@")
-        case .restore: request.kind == "site" || !request.target.isEmpty
-        case .attach: matchingCertificates.contains { $0.id == request.certificateID }
-        case .backup: !choosingSource || (!loadingSources && sources.contains { $0.id == sourceID })
-        default: true
+        case .createSite, .editSite:
+            guard data?.readOnly == false, !request.domain.isEmpty, data?.siteConflict(request) == nil else { return false }
+            guard secureWWWTarget != nil else { return true }
+            if case .covered = wwwCheck { return true }
+            return false
+        case .createDatabase: return !request.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .grant: return !request.user.isEmpty && request.password.count >= 12
+        case .issue: return tlsSite != nil && request.terms && request.email.contains("@")
+        case .restore: return request.kind == "site" || !request.target.isEmpty
+        case .attach: return matchingCertificates.contains { $0.id == request.certificateID }
+        case .backup: return !choosingSource || (!loadingSources && sources.contains { $0.id == sourceID })
+        default: return true
         }
     }
 
@@ -109,18 +146,7 @@ struct HostingForm: View {
     @ViewBuilder private var fields: some View {
         switch request.action {
         case .createSite, .editSite:
-            if request.action == .createSite {
-                TextField("Домен, например example.com", text: $request.name)
-                Text("Nginx создаст виртуальный хост на порту 80 и стартовую страницу. Укажите в DNS адрес этого сервера.")
-            } else {
-                Toggle("Сайт включён", isOn: $request.active)
-                Text("Приостановленный сайт отвечает кодом 503. Файлы сохраняются.")
-            }
-            Picker("Обработка запросов", selection: $request.mode) {
-                Text("Статический сайт").tag("")
-                ForEach(data?.modes ?? [], id: \.self) { version in Text("PHP-FPM " + version).tag(version) }
-            }
-            Text("После проверки конфигурации Nginx перечитает настройки.").foregroundStyle(.secondary)
+            siteSettings
         case .createDatabase:
             TextField("Имя базы MySQL", text: $request.name)
             Text("Латинские буквы, цифры и знак подчёркивания, до 64 символов. Кодировка utf8mb4.")
@@ -133,7 +159,7 @@ struct HostingForm: View {
             Text("Команда относится ко всей службе. Остановка или перезапуск может прервать работу зависящих от неё сайтов.")
         case .issue:
             TextField("Электронная почта администратора", text: $request.email)
-            Text("Certbot передаст домен и почту в Let’s Encrypt. Для HTTP-01 нужны верные записи DNS и доступ с интернета на порт 80. После выпуска включится перенаправление на HTTPS.")
+            Text("Certbot передаст все указанные имена сайта и почту в Let’s Encrypt. Для каждого имени нужны записи DNS и доступ с интернета на порт 80. После выпуска включится перенаправление на HTTPS.")
             Link("Условия Let’s Encrypt", destination: URL(string: "https://letsencrypt.org/repository/")!)
             Toggle("Принимаю условия Let’s Encrypt", isOn: $request.terms)
         case .attach:
@@ -142,9 +168,10 @@ struct HostingForm: View {
             }
             if let selected = matchingCertificates.first(where: { $0.id == request.certificateID }) {
                 Text(selected.period).font(.callout)
+                Text("Имена в сертификате · " + selected.domains.joined(separator: ", ")).font(.callout)
                 Text("SHA-256 · " + selected.id).font(.caption.monospaced()).textSelection(.enabled)
             }
-            Text("Проверим имя домена, срок и конфигурацию Nginx. HTTP будет перенаправлен на HTTPS.")
+            Text("Проверим все имена сайта, срок и конфигурацию Nginx. HTTP будет перенаправлен на HTTPS.")
         case .detach:
             Text("Сайт перейдёт на HTTP. Сертификат и ключ сохранятся на сервере.")
         case .renew:
@@ -169,17 +196,73 @@ struct HostingForm: View {
             } else if request.kind == "site" {
                 Text(request.target).font(.caption.monospaced()).textSelection(.enabled)
             }
-            Text(request.kind == "site" ? "В архив войдут файлы публичной папки сайта." : "В дамп войдут структура и данные таблиц MySQL. Триггеры, процедуры и события исключены.")
+            Text(request.kind == "site" ? "Сохраним публичную папку сайта, владельцев, группы, права и время изменения файлов." : "В дамп войдут структура и данные таблиц MySQL. Триггеры, процедуры и события исключены.")
             Text("Копия и SHA-256 останутся в /var/backups/serverboshqaruvi. Скачать их можно в разделе «Бэкапы» через «Файлы».")
         case .restore:
             if request.kind == "database" {
                 TextField("Имя новой базы MySQL", text: $request.target)
                 Text("Проверим SHA-256 и импортируем дамп в новую базу. Выберите свободное имя.")
             } else {
-                Text("Проверим SHA-256 и распакуем файлы в отдельную закрытую папку на сервере. Её можно открыть через SFTP.")
+                let backup = data?.backups?.first(where: { $0.name == request.name })
+                if let backup { Text(backup.source).font(.headline).textSelection(.enabled) }
+                Text("После проверки SHA-256 файлы будут извлечены в отдельную папку на сервере. Рабочий сайт останется без изменений.")
+                if backup?.hasMetadata == true {
+                    Text("Проверим учётные записи, восстановим владельцев, группы, права и время изменения.")
+                } else {
+                    Label("Старая копия. Точное восстановление прав, владельцев и времени изменения недоступно.",
+                          systemImage: "info.circle").foregroundStyle(DashboardColors(scheme).secondary)
+                }
             }
         default: EmptyView()
         }
+    }
+
+    @ViewBuilder private var siteSettings: some View {
+        if request.action == .createSite {
+            TextField("Домен, например example.com", text: $request.name)
+            Text("Nginx будет принимать запросы на порту 80. Укажите в DNS адрес сервера для каждого имени сайта.")
+                .font(.callout).foregroundStyle(DashboardColors(scheme).secondary)
+        } else {
+            Toggle("Сайт включён", isOn: $request.active)
+            if !request.active {
+                Text("Приостановленный сайт отвечает кодом 503. Файлы сохраняются.")
+                    .font(.callout).foregroundStyle(DashboardColors(scheme).secondary)
+            }
+        }
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("Дополнительный адрес www", isOn: $request.www)
+                .disabled(!request.www && !request.allowsWWW)
+            if request.www && !request.domain.isEmpty {
+                Text(request.wwwDomain).font(.callout.monospaced()).textSelection(.enabled)
+            }
+            if let issue = data?.siteConflict(request) {
+                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(DashboardColors(scheme).error)
+            } else if !request.allowsWWW {
+                Text("Для www нужен основной домен без www. Вместе с префиксом допустимо до 253 символов.")
+                    .foregroundStyle(DashboardColors(scheme).secondary)
+            } else if secureWWWTarget != nil {
+                switch wwwCheck {
+                case .loading: ProgressView("Сверяю имена в сертификате…").controlSize(.small)
+                case .covered: Label("Сертификат покрывает оба имени.", systemImage: "checkmark.circle")
+                case .failed(let message):
+                    Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(DashboardColors(scheme).error)
+                }
+            }
+        }
+        Picker("Обработка запросов", selection: $request.mode) {
+            Text("Статический сайт").tag("")
+            ForEach(data?.modes ?? [], id: \.self) { version in Text("PHP-FPM " + version).tag(version) }
+        }
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("Маршруты одностраничного приложения (SPA)", isOn: $request.spa)
+                .disabled(!request.mode.isEmpty)
+            Text(request.mode.isEmpty
+                ? "В режиме SPA вложенные маршруты откроют index.html. Отсутствующие файлы с расширением вернут 404."
+                : "Режим SPA доступен для статического сайта.")
+                .font(.callout).foregroundStyle(DashboardColors(scheme).secondary)
+        }
+        Text("После проверки конфигурации Nginx перечитает настройки.")
+            .font(.callout).foregroundStyle(DashboardColors(scheme).secondary)
     }
 
     private var choosingSource: Bool { request.action == .backup && request.name.isEmpty }

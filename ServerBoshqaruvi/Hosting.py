@@ -137,10 +137,25 @@ def atomic_write(path, body):
             staged.unlink(missing_ok=True)
 
 
-def nginx_config(domain, mode, active, certificate):
+def site_aliases(domain, www):
+    require(type(www) is bool, "Укажите, нужен ли сайту адрес с www.")
+    if not www:
+        return []
+    require(not domain.startswith("www.") and DOMAIN.fullmatch("www." + domain),
+            "Для www укажите основной домен без www и проверьте длину имени.")
+    return ["www." + domain]
+
+
+def nginx_config(domain, mode, active, certificate, www=False, spa=False):
     root = document_root(domain)
-    options = json.dumps([domain, mode, active, certificate], separators=(",", ":"))
-    common = f"""    server_name {domain};
+    aliases = site_aliases(domain, www)
+    require(type(spa) is bool and not (spa and mode), "Режим SPA доступен только для статического сайта.")
+    # Preserve the exact bytes used to recognise existing four-field configurations.
+    fields = [domain, mode, active, certificate]
+    if www or spa:
+        fields.extend([www, spa])
+    options = json.dumps(fields, separators=(",", ":"))
+    common = f"""    server_name {" ".join([domain, *aliases])};
     root {root};
     location ~ ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$ {{ try_files $uri =404; }}
 """
@@ -148,10 +163,9 @@ def nginx_config(domain, mode, active, certificate):
         locations = "    location / { return 503; }\n"
     else:
         index = "index.php index.html" if mode else "index.html"
-        locations = f"    index {index};\n" + """\
-    location ~ /\\. { deny all; }
-    location / { try_files $uri $uri/ =404; }
-"""
+        locations = f"    index {index};\n    location ~ /\\. {{ deny all; }}\n"
+        if not spa:
+            locations += "    location / { try_files $uri $uri/ =404; }\n"
         if mode:
             locations += f"""    location ~ \\.php$ {{
         try_files $uri =404;
@@ -160,9 +174,21 @@ def nginx_config(domain, mode, active, certificate):
     }}
 """
         locations += "    location ~* \\.php { return 404; }\n"
+        if spa:
+            # Keep missing assets (including index.html itself) out of the SPA fallback.
+            locations += """\
+    location ~* ^/(assets|fonts)(/|$) { try_files $uri =404; }
+    location ~ \\.[^/]+$ { try_files $uri =404; }
+    location / { try_files $uri /index.html; }
+"""
     content = f"# ServerBoshqaruvi {options}\nserver {{\n    listen 80;\n" + common
     if certificate:
-        content += f"""    location / {{ return 301 https://{domain}$request_uri; }}
+        if www:
+            # Redirect only the two configured names even if this is the default server.
+            pattern = domain.replace(".", "\\.")
+            content += f"    if ($host !~ ^(www\\.)?{pattern}$) {{ return 404; }}\n"
+        redirect = "$host" if www else domain
+        content += f"""    location / {{ return 301 https://{redirect}$request_uri; }}
 }}
 server {{
     listen 443 ssl;
@@ -179,16 +205,21 @@ def managed_config(path):
     if not content.startswith(b"# ServerBoshqaruvi "):
         return None
     try:
-        domain, mode, active, cert = json.loads(content.split(b"\n", 1)[0].split(b" ", 2)[2])
+        fields = json.loads(content.split(b"\n", 1)[0].split(b" ", 2)[2])
+        if not isinstance(fields, list) or len(fields) not in (4, 6):
+            return None
+        domain, mode, active, cert = fields[:4]
+        www, spa = fields[4:] or (False, False)
         if not (DOMAIN.fullmatch(domain) and config_path(domain) == path
                 and re.fullmatch(r"(\d+\.\d+)?", mode) and type(active) is bool
                 and re.fullmatch(r"[a-zA-Z0-9._-]*", cert) and cert not in (".", "..")):
             return None
-        if content != nginx_config(domain, mode, active, cert):
+        if content != nginx_config(domain, mode, active, cert, www, spa):
             return None
         return dict(name=domain, path=str(document_root(domain)), engine="Nginx",
+                    aliases=site_aliases(domain, www), spa=spa,
                     mode=mode, active=active, certificate=cert, managed=True)
-    except (ValueError, TypeError, IndexError):
+    except (Problem, ValueError, TypeError, IndexError):
         return None
 
 
@@ -364,7 +395,7 @@ def merge_sites(records):
     for group in groups:
         versions = group["versions"]
         yield dict(name=group["name"], aliases=sorted(group["aliases"]), path=group["path"],
-                   engine=" + ".join(sorted(group["engines"], reverse=True)), managed=False, active=True,
+                   engine=" + ".join(sorted(group["engines"], reverse=True)), managed=False, active=True, spa=False,
                    mode=next(iter(versions)) if len(versions) == 1 else "", certificate="",
                    tls=group["tls"], certs=group["certs"])
 
@@ -412,7 +443,7 @@ def virtual_hosts(*, details=False, skipped=None, certificate_files=None):
                 owned = managed_config(path) if folder == ENABLED else None
                 if owned:
                     cert = owned["certificate"]
-                    owned.update(aliases=[], tls=bool(cert), certs={str(CERTS / cert / "fullchain.pem")} if cert else set())
+                    owned.update(tls=bool(cert), certs={str(CERTS / cert / "fullchain.pem")} if cert else set())
                     managed.append(owned)
                     continue
                 raw = read_config(path)
@@ -492,21 +523,41 @@ def nginx_dump():
     return result.stdout
 
 
+def check_site_names(site, current, create=False):
+    name = site["name"]
+    hosts = set()
+    for other in virtual_hosts():
+        if not create and other["managed"] and other["name"] == name:
+            continue
+        hosts.update([other["name"], *other["aliases"]])
+    # nginx -T also contains includes outside the directories we inventory.
+    own = f"# configuration file {config_path(name)}:"
+    for section in re.split(r"(?m)(?=^# configuration file )", current):
+        if not create and section.partition("\n")[0] == own:
+            continue
+        text = re.sub(r"(?m)#.*$", "", section)
+        for group in re.findall(r"(?m)(?:^|[;{}])\s*server_name\s+([^;{}]+)(?=;)", text):
+            hosts.update(item.strip("'\"").lower().rstrip(".") for item in group.split())
+    for target in [name, *site["aliases"]]:
+        # Nginx wildcards may match several labels. A leading dot includes the apex.
+        conflict = any(host == target or (host.startswith("*.") and target.endswith(host[1:]))
+                       or (host.startswith(".") and (target == host[1:] or target.endswith(host)))
+                       or (host.endswith(".*") and target.startswith(host[:-1])) for host in hosts)
+        require(not conflict, f"Домен {target} уже используется другим сайтом.")
+
+
 def apply_site(site, create=False):
     check_web_stack()
     name = site["name"]
     path = config_path(name)
     previous = None
-    current = nginx_dump()
+    check_site_names(site, nginx_dump(), create)
     if create:
-        hosts = {domain for item in virtual_hosts() for domain in [item["name"], *item["aliases"]]}
-        for group in re.findall(r"(?m)^\s*server_name\s+([^;{}]+);", current):
-            hosts.update(item.strip('"').lower() for item in group.split())
-        require(name not in hosts and not os.path.lexists(path), "Домен или файл конфигурации уже используется.")
+        require(not os.path.lexists(path), "Файл конфигурации уже используется.")
     else:
         require(managed_config(path), "Файл изменился вне приложения.")
         previous = path.read_bytes()
-    body = nginx_config(name, site["mode"], site["active"], site["certificate"])
+    body = nginx_config(name, site["mode"], site["active"], site["certificate"], bool(site["aliases"]), site["spa"])
     root = document_root(name)
     directory = root.parent
     index = root / "index.html"
@@ -552,15 +603,23 @@ def apply_site(site, create=False):
 def configure_site(request):
     name = request["name"].lower()
     require(DOMAIN.fullmatch(name), "Укажите полное доменное имя латиницей, без протокола и пути.")
-    mode = request.get("mode", "")
-    require(not mode or mode in php_modes(), "Выбранный сокет PHP-FPM недоступен.")
     create = request["action"] == "createSite"
     if create:
-        site = dict(name=name, mode=mode, active=True, certificate="")
+        site = dict(name=name, mode="", active=True, certificate="", aliases=[], spa=False)
     else:
         site = managed_site(name)
-        site.update(mode=mode, active=request["active"])
+        site["active"] = request.get("active", site["active"])
         require(type(site["active"]) is bool, "Неизвестный режим сайта.")
+    mode = request.get("mode", site["mode"])
+    require(mode == "" or mode in php_modes(), "Выбранный сокет PHP-FPM недоступен.")
+    aliases = site_aliases(name, request.get("www", bool(site["aliases"])))
+    spa = request.get("spa", site["spa"])
+    require(type(spa) is bool and not (spa and mode), "Режим SPA доступен только для статического сайта.")
+    check_names = site["certificate"] and (aliases or site["aliases"])
+    site.update(mode=mode, spa=spa, aliases=aliases)
+    if check_names:
+        check_web_stack()
+        check_certificate_names(site, site["certificate"])
     return apply_site(site, create)
 
 
@@ -664,6 +723,17 @@ def available_certificates():
     return result
 
 
+def check_certificate_names(site, certificate):
+    path = str(CERTS / certificate / "fullchain.pem")
+    for host in [site["name"], *site["aliases"]]:
+        # OpenSSL versions differ on whether a mismatch returns a nonzero status.
+        try:
+            match = run(["openssl", "x509", "-in", path, "-checkhost", host, "-noout"]).stdout
+        except Problem as error:
+            raise Problem(f"Не удалось подтвердить сертификат для домена {host}. {error}") from error
+        require("does match certificate" in match, f"Сертификат не подходит для домена {host}.")
+
+
 def update_tls(request):
     check_web_stack()
     name = request["name"]
@@ -696,19 +766,23 @@ def update_tls(request):
         require(not site["certificate"] and not os.path.lexists(CERTS / name)
                 and not (CERTS.parent / "renewal" / (name + ".conf")).exists(),
                 "Сертификат уже существует. Используйте подключение или продление.")
+        check_site_names(site, nginx_dump() if site["aliases"] else "")
+        domains = [arg for host in [name, *site["aliases"]] for arg in ("-d", host)]
         run(["certbot", "certonly", "--non-interactive", "--webroot", "-w", site["path"],
-             "-d", name, "--cert-name", name, "--email", mail, "--agree-tos",
+             *domains, "--cert-name", name, "--email", mail, "--agree-tos",
              "--server", "https://acme-v02.api.letsencrypt.org/directory"], timeout=240)
         cert = name
     elif action == "renew":
         cert = site["certificate"]
         require(cert and cert == name, "Для общего сертификата используйте его исходный способ продления.")
+        check_site_names(site, nginx_dump() if site["aliases"] else "")
+        if site["aliases"]:
+            check_certificate_names(site, cert)
         run(["certbot", "renew", "--non-interactive", "--cert-name", cert], timeout=240)
     require(cert in [item["name"] for item in available_certificates()], "Сертификат или закрытый ключ недоступен.")
     file = str(CERTS / cert / "fullchain.pem")
     run(["openssl", "x509", "-in", file, "-checkend", "0", "-noout"])
-    match = run(["openssl", "x509", "-in", file, "-checkhost", name, "-noout"]).stdout
-    require("does match certificate" in match, "Сертификат не подходит для выбранного домена.")
+    check_certificate_names(site, cert)
     site["certificate"] = cert
     result = apply_site(site)
     if action == "renew":
@@ -822,7 +896,8 @@ def backup_list():
         try:
             content = read_manifest(folder)
             items.append(dict(name=folder.name, path=str(folder), kind=content["kind"],
-                              source=content["source"], size=(folder / content["file"]).stat().st_size))
+                              source=content["source"], size=(folder / content["file"]).stat().st_size,
+                              metadata=content.get("siteVersion") == 2))
         except (OSError, Problem):
             skipped += 1
     return dict(backups=items, skipped=skipped)
@@ -839,6 +914,7 @@ def read_manifest(folder):
     require(isinstance(content, dict) and content.get("kind") in ("site", "database")
             and content.get("file") == ("site.tar.gz" if content["kind"] == "site" else "database.sql")
             and isinstance(content.get("source"), str) and content["source"]
+            and ("siteVersion" not in content or (content["kind"] == "site" and content["siteVersion"] == 2))
             and isinstance(content.get("digest"), str) and re.fullmatch(r"[0-9a-f]{64}", content["digest"]),
             "Ошибка формата копии.")
     path = folder / content["file"]
@@ -858,6 +934,120 @@ def site_source(name, requested):
     return requested
 
 
+def write_site_archive(source, path):
+    import grp
+    import pwd
+    import stat
+
+    device = os.stat(source, follow_symlinks=False).st_dev
+
+    def add(relative, parent=None):
+        name = source if parent is None else relative.name
+        before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        directory = stat.S_ISDIR(before.st_mode)
+        require(before.st_dev == device and (directory or (parent is not None and stat.S_ISREG(before.st_mode))),
+                "Копия сайта поддерживает только каталоги и обычные файлы одной файловой системы.")
+        # Resolve children relative to the already opened directory, never through a link.
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            require(os.path.samestat(before, info), "Состав сайта изменился во время копирования.")
+            item = tarfile.TarInfo(str(relative))
+            item.mode = stat.S_IMODE(info.st_mode)
+            require(not item.mode & ~0o775, "Не поддерживаются специальные права или запись для всех.")
+            try:
+                item.uname = pwd.getpwuid(info.st_uid).pw_name
+                item.gname = grp.getgrgid(info.st_gid).gr_name
+            except KeyError:
+                raise Problem("Для владельца или группы файлов сайта не найдено системное имя.")
+            item.mtime = info.st_mtime_ns // 1_000_000_000
+            item.pax_headers["SB.mtime_ns"] = str(info.st_mtime_ns)
+            if directory:
+                item.type = tarfile.DIRTYPE
+                archive.addfile(item)
+                for child in os.listdir(fd):
+                    add(relative / child, fd)
+            else:
+                item.size = info.st_size
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    item.pax_headers["SB.sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+                    stream.seek(0)
+                    archive.addfile(item, stream)
+            require(os.fstat(fd).st_ctime_ns == info.st_ctime_ns, "Сайт изменился во время копирования.")
+        finally:
+            os.close(fd)
+
+    with tarfile.open(path, "x:gz", format=tarfile.PAX_FORMAT) as archive:
+        add(Path("."))
+
+
+def site_metadata(archive, version):
+    import grp
+    import pwd
+
+    entries = {}
+    for item in archive:
+        relative = Path(item.name)
+        require(item.name and not relative.is_absolute() and ".." not in relative.parts,
+                "Путь в копии сайта выходит за пределы каталога.")
+        if not version:
+            require("SB.mtime_ns" not in item.pax_headers and "SB.sha256" not in item.pax_headers,
+                    "Версия копии сайта отсутствует в описании.")
+            continue
+        parent = entries.get(relative.parent)
+        require(item.name == str(relative) and relative not in entries and item.size >= 0
+                and ((item.isdir() and item.size == 0) or item.type == tarfile.REGTYPE)
+                and (item.isdir() if relative == Path(".") else parent and parent[0].isdir()),
+                "Повреждена структура каталогов в копии сайта.")
+        stamp = item.pax_headers.get("SB.mtime_ns", "")
+        require(not item.mode & ~0o775 and re.fullmatch(r"-?\d{1,19}", stamp)
+                and int(stamp) // 1_000_000_000 == item.mtime,
+                "Повреждено время изменения или недопустимы права в копии сайта.")
+        try:
+            uid = pwd.getpwnam(item.uname).pw_uid
+            gid = grp.getgrnam(item.gname).gr_gid
+        except (KeyError, ValueError):
+            raise Problem("В системе отсутствует владелец или группа из копии сайта.")
+        if item.isfile():
+            with archive.extractfile(item) as stream:
+                require(hashlib.file_digest(stream, "sha256").hexdigest() == item.pax_headers.get("SB.sha256"),
+                        "Контрольная сумма файла в копии сайта не совпала.")
+        entries[relative] = (item, uid, gid, int(stamp))
+    require(not version or entries, "Копия сайта пуста.")
+    return entries
+
+
+def restore_site(path, version, verify):
+    legacy = " Старая копия без точного восстановления прав, владельцев и времени." if not version else ""
+    dest = None
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            entries = site_metadata(archive, version)
+            if verify:
+                return dict(message="SHA-256 копии сайта проверен." + legacy)
+            require(callable(getattr(tarfile, "data_filter", None)), "Для безопасной распаковки обновите Python 3.")
+            dest = Path(tempfile.mkdtemp(prefix="restore-", dir=BACKUPS))
+            archive.extractall(dest, filter="data")
+            # Finish children first. Changes inside a directory must not reset its restored mtime.
+            for relative, (item, uid, gid, stamp) in reversed(entries.items()):
+                target = dest / relative
+                if item.isfile():
+                    require(digest(target) == item.pax_headers["SB.sha256"], "Ошибка проверки извлечённого файла.")
+                os.chown(target, uid, gid, follow_symlinks=False)
+                os.chmod(target, item.mode, follow_symlinks=False)
+                os.utime(target, ns=(stamp, stamp), follow_symlinks=False)
+                actual = target.lstat()
+                require((actual.st_uid, actual.st_gid, actual.st_mode & 0o7777, actual.st_mtime_ns)
+                        == (uid, gid, item.mode, stamp), "Не удалось точно восстановить метаданные сайта.")
+        return dict(message=f"Копия распакована в {dest}." + legacy, folder=str(dest))
+    except Exception as error:
+        if dest is not None:
+            shutil.rmtree(dest)
+        if isinstance(error, Problem):
+            raise
+        raise Problem("Не удалось безопасно проверить или распаковать архив сайта.") from error
+
+
 def create_backup(kind, name, requested):
     if kind == "site":
         require(not sites_read_only(), "Сайты доступны только для чтения.")
@@ -873,7 +1063,7 @@ def create_backup(kind, name, requested):
     try:
         if kind == "site":
             archive = staging / "site.tar.gz"
-            run(["tar", "--one-file-system", "-czf", str(archive), "-C", source, "."], timeout=850)
+            write_site_archive(source, archive)
         else:
             archive = staging / "database.sql"
             with archive.open("xb") as stream:
@@ -882,6 +1072,8 @@ def create_backup(kind, name, requested):
                      name], stdout=stream, timeout=850)
         archive.chmod(0o600)
         metadata = dict(kind=kind, source=name, file=archive.name, digest=digest(archive))
+        if kind == "site":
+            metadata["siteVersion"] = 2
         (staging / "manifest.json").write_text(json.dumps(metadata))
         staging.rename(target)
     finally:
@@ -898,18 +1090,10 @@ def restore_backup(request):
     meta = read_manifest(folder)
     path = folder / meta["file"]
     require(digest(path) == meta["digest"], "Контрольная сумма не совпала. Восстановление остановлено.")
+    if meta["kind"] == "site":
+        return restore_site(path, meta.get("siteVersion"), request["action"] == "verify")
     if request["action"] == "verify":
         return dict(message="SHA-256 совпадает с контрольной суммой при создании.")
-    if meta["kind"] == "site":
-        dest = Path(tempfile.mkdtemp(prefix="restore-", dir=BACKUPS))
-        try:
-            with tarfile.open(path, "r:gz") as archive:
-                require(hasattr(tarfile, "data_filter"), "Для безопасной распаковки обновите Python 3.")
-                archive.extractall(dest, filter="data")
-        except Exception:
-            shutil.rmtree(dest)
-            raise Problem("Не удалось безопасно распаковать архив сайта.")
-        return dict(message=f"Копия распакована в {dest}", folder=str(dest))
     name = request["target"]
     create_database(name)
     try:

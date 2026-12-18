@@ -213,7 +213,7 @@ struct HostingView: View {
                         if !site.path.isEmpty { fileButton(site.path) }
                         if site.managed {
                             Button("Настройки", systemImage: "slider.horizontal.3") {
-                                form = HostingRequest(action: .editSite, name: site.name, mode: site.mode, active: site.active)
+                                form = site.editRequest
                             }.disabled(response.warning?.isEmpty == false)
                             Button("SSL", systemImage: "lock") { navigate(.certificates, site.name) }
                         }
@@ -305,7 +305,7 @@ struct HostingView: View {
                    icon: "exclamationmark.triangle", color: colors.chartGold)
         }
         if connections && !sites.isEmpty {
-            let filtered = sites.filter { matches($0.name) || matches($0.certificate) }
+            let filtered = sites.filter { $0.names.contains(where: matches) || matches($0.certificate) }
             filterBar("Сайты приложения", count: filtered.count)
             if response.certbot != true {
                 notice("Для выпуска и продления нужен Certbot.", icon: "info.circle", color: colors.secondary)
@@ -350,33 +350,52 @@ struct HostingView: View {
         }
         let available = certs.filter { $0.name != site.certificate }
         let linked = !site.certificate.isEmpty
+        let existing = response.certificates?.contains { $0.selectable == true && $0.name == site.name } == true
         let label = linked ? site.certificate : (site.tls ? "Привязка не определена" : "Сертификат не подключён")
         card(site.name, symbol: linked ? "lock" : "lock.open", subtitle: label) {
-            if let active { certificateDates(active) }
+            if !site.aliases.isEmpty {
+                Text("Псевдонимы · " + site.aliases.joined(separator: ", "))
+                    .font(.callout).foregroundStyle(colors.secondary).textSelection(.enabled)
+            }
+            if let active {
+                certificateDates(active)
+                let missing = active.missingNames(for: site)
+                if !missing.isEmpty {
+                    notice("Сертификат не покрывает " + missing.joined(separator: ", "),
+                           icon: "exclamationmark.triangle", color: colors.error)
+                }
+            } else if linked {
+                notice("Не удалось подтвердить текущий сертификат.", icon: "exclamationmark.triangle", color: colors.chartGold)
+            }
             if !linked && site.tls {
                 notice("Проверьте привязку в конфигурации Nginx.", icon: "info.circle", color: colors.secondary)
             } else {
+                if !linked && available.isEmpty {
+                    notice(existing
+                        ? "В Certbot уже есть выпуск с этим именем. Проверьте его срок и охват имён сайта."
+                        : "Нет подходящего сертификата для всех имён сайта.",
+                           icon: "info.circle", color: colors.secondary)
+                }
                 ActionRow {
                     if let first = available.first {
                         Button(linked ? "Заменить…" : "Подключить…", systemImage: "link") {
-                            form = .init(action: .attach, name: site.name, certificate: first.name,
-                                         previous: site.certificate, certificateID: first.id)
+                            form = site.tlsRequest(.attach, selected: first)
                         }
                     }
-                    if !linked && available.isEmpty && response.certbot == true && (response.skipped ?? 0) == 0 {
+                    if !linked && !existing && available.isEmpty && response.certbot == true && (response.skipped ?? 0) == 0 {
                         Button("Выпустить Let’s Encrypt…", systemImage: "plus") {
-                            form = .init(action: .issue, name: site.name)
+                            form = site.tlsRequest(.issue)
                         }
                     }
-                    if let active, active.renewable == true && site.certificate == site.name {
+                    if let active, active.renewable == true && site.certificate == site.name
+                        && active.missingNames(for: site).isEmpty {
                         Button("Продление…", systemImage: "arrow.clockwise") {
-                            form = .init(action: .renew, name: site.name,
-                                         previous: site.certificate, certificateID: active.id)
+                            form = site.tlsRequest(.renew, selected: active)
                         }
                     }
                     if linked {
                         Button("Отключить HTTPS…") {
-                            form = .init(action: .detach, name: site.name, previous: site.certificate)
+                            form = site.tlsRequest(.detach)
                         }
                     }
                 }
@@ -439,6 +458,12 @@ struct HostingView: View {
             let site = backup.kind == "site"
             card(backup.source, symbol: site ? "globe" : "cylinder",
                  subtitle: (site ? "Файлы сайта" : "MySQL") + "  ·  " + backup.time + "  ·  " + bytes(backup.size)) {
+                if site {
+                    Label(backup.hasMetadata ? "Владельцы, права и время изменения сохранены"
+                                             : "Старая копия без точного восстановления прав",
+                          systemImage: backup.hasMetadata ? "person.badge.shield.checkmark" : "info.circle")
+                        .font(.callout).foregroundStyle(colors.secondary)
+                }
                 ActionRow {
                     fileButton(backup.path)
                     Button("Проверить") { read(.init(action: .verify, name: backup.name)) }
