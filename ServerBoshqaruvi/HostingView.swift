@@ -218,46 +218,43 @@ struct HostingView: View {
     }
 
     @ViewBuilder private func certificates(_ response: HostingResponse) -> some View {
-        let sites = (response.sites ?? []).filter(\.managed)
-        let certs = response.certificates ?? []
-        if response.certbot != true {
-            notice("Для выпуска и продления установите Certbot на сервере.", icon: "info.circle", color: colors.secondary)
+        let all = response.certificates ?? []
+        let items = all.filter { matches($0.name) || $0.domains.contains(where: matches) }
+        filterBar(query.isEmpty ? "Всего сертификатов" : "Найдено", count: items.count)
+        notice("Только просмотр. Сертификаты отсортированы по дате окончания.",
+               icon: "eye", color: colors.secondary)
+        if let skipped = response.skipped, skipped > 0 {
+            notice("Пропущено файлов — \(skipped). Список может быть неполным.",
+                   icon: "exclamationmark.triangle", color: colors.chartGold)
         }
-        if sites.isEmpty {
-            Button("Открыть сайты", systemImage: "globe") { navigate(.sites) }
-            Text("Подключение HTTPS доступно для сайтов, созданных в приложении.").foregroundStyle(colors.secondary)
+        if items.isEmpty {
+            empty(query.isEmpty ? "Сертификаты не найдены" : "Нет совпадений", symbol: "lock.shield")
         }
-        ForEach(sites) { site in
-            let enabled = !site.certificate.isEmpty
-            let cert = certs.first { $0.name == site.certificate }
-            card(site.name, symbol: enabled ? "lock.shield.fill" : "lock.open",
-                 subtitle: enabled ? (cert?.validity ?? "Файл сертификата недоступен") : "HTTP") {
-                HStack {
-                    if enabled {
-                        Button("Продлить…") { form = .init(action: .renew, name: site.name) }
-                            .disabled(response.certbot != true || site.name != site.certificate)
-                        Button("Отключить HTTPS…") { form = .init(action: .detach, name: site.name) }
-                    } else {
-                        Button("Выпустить Let’s Encrypt…") { form = .init(action: .issue, name: site.name) }
-                            .disabled(response.certbot != true)
-                    }
-                    if !certs.isEmpty {
-                        Button("Подключить…") {
-                            let match = certs.first { $0.domains.contains(site.name) }
-                            form = .init(action: .attach, name: site.name, certificate: match?.name ?? certs[0].name)
-                        }
-                    }
+        ForEach(items) { cert in
+            card(cert.name, symbol: "checkmark.seal", subtitle: "") {
+                Text(cert.domains.isEmpty ? "Домены не указаны" : cert.domains.joined(separator: ", "))
+                    .font(.callout).textSelection(.enabled)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) { certificateDates(cert) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 6) { certificateDates(cert) }
                 }
-                .disabled(response.warning?.isEmpty == false)
+                .font(.callout).foregroundStyle(colors.secondary)
             }
         }
-        if !certs.isEmpty {
-            Text("На сервере").font(.headline).padding(.top, 8)
-            ForEach(certs) { cert in
-                card(cert.name, symbol: "checkmark.seal", subtitle: cert.validity) {
-                    Text(cert.domains.joined(separator: ", ")).font(.callout).textSelection(.enabled)
-                }
-            }
+    }
+
+    @ViewBuilder private func certificateDates(_ cert: HostingResponse.Certificate) -> some View {
+        let now = Date.now
+        let end = Date(timeIntervalSince1970: cert.expires)
+        Label(cert.period, systemImage: "calendar").textSelection(.enabled)
+        if end <= now {
+            Label("Истёк", systemImage: "exclamationmark.circle").foregroundStyle(colors.error)
+        } else if cert.starts > now.timeIntervalSince1970 {
+            Label("Срок ещё не начался", systemImage: "clock").foregroundStyle(colors.chartGold)
+        } else {
+            let days = Calendar.current.dateComponents([.day], from: now, to: end).day ?? 0
+            Label(days == 0 ? "Менее суток" : "Осталось \(days) дн.", systemImage: "clock")
+                .foregroundStyle(days < 30 ? colors.chartGold : colors.success)
         }
     }
 

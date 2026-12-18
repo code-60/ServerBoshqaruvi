@@ -271,6 +271,75 @@ class SiteInventoryTests(unittest.TestCase):
         self.assertEqual([(s["name"], s["mode"]) for s in result["sites"]],
                          [("a.test", "8.2"), ("b.test", "8.4")])
 
+    def test_certificate_inventory_is_read_only_and_deduplicates_by_leaf(self):
+        self.write("mgrctl", "")
+        for ext in ("crt", "crtca", "ca", "key", "csr"):
+            self.write("www/httpd-cert/mail/shop." + ext, "fixture")
+        self.write("www/httpd-cert/user/old.crt", "expired")
+        self.write("www/httpd-cert/user/unattached.crt", "unattached")
+        self.write("www/httpd-cert/user/privkey.pem", "must not be read")
+        self.write("www/httpd-cert/user/private-key-backup.pem", "must not be read")
+        cert = self.write("archive/team/fullchain1.pem", "shared")
+        (panel.CERTS / "team").mkdir(parents=True)
+        (panel.CERTS / "team/fullchain.pem").symlink_to(cert)
+        custom = self.write("custom/other.pem", "public")
+        self.write("etc/nginx/sites-enabled/default", f"""
+            server {{ server_name _; listen 443 ssl;
+                ssl_certificate {custom};
+                ssl_certificate_key /private/key.pem;
+            }}
+        """)
+        self.write("etc/apache2/sites-enabled/shop.conf", f"""
+            <VirtualHost *:443>
+                ServerName shop.test
+                SSLCertificateFile {panel.WEB}/httpd-cert/mail/shop.crt
+            </VirtualHost>
+        """)
+        dates = {"old.crt": 2020, "shop.crt": 2030, "shop.crtca": 2030, "fullchain1.pem": 2030,
+                 "other.pem": 2031, "unattached.crt": 2032}
+
+        def openssl(args, **kwargs):
+            self.assertEqual(args[:3], ["openssl", "x509", "-in"])
+            self.assertIn("-noout", args)
+            self.assertIn("-sha256", args)
+            self.assertNotIn("-out", args)
+            year = dates[Path(args[3]).name]
+            digest = ":".join([f"{year % 100:02X}"] * 32)
+            text = (f"notBefore=Jan  1 00:00:00 2019 GMT\nnotAfter=Jan  1 00:00:00 {year} GMT\n"
+                    f"sha256 Fingerprint={digest}\nsubject=\n    CN=legacy.test\n")
+            if year != 2032:
+                text += "X509v3 Subject Alternative Name:\n    DNS:SHOP.test, DNS:*.shop.test, DNS:shop.test\n"
+            return panel.subprocess.CompletedProcess(args, 0, stdout=text)
+
+        self.run_command.side_effect = openssl
+        with patch.object(panel, "available_certificates", side_effect=AssertionError), \
+                patch.object(panel, "update_tls", side_effect=AssertionError):
+            result = panel.handle({"action": "certificates"})
+        self.assertTrue(result["readOnly"])
+        self.assertEqual(result["skipped"], 0)
+        certs = result["certificates"]
+        self.assertEqual(len(certs), 4)
+        self.assertEqual(len({cert["id"] for cert in certs}), 4)
+        self.assertEqual([item["expires"] for item in certs], [1577836800, 1893456000, 1924992000, 1956528000])
+        self.assertTrue(all(cert["starts"] == 1546300800 for cert in certs))
+        self.assertEqual(certs[-1]["domains"], ["legacy.test"])
+        self.assertTrue(all(cert["domains"] == ["*.shop.test", "shop.test"] for cert in certs[:-1]))
+        self.assertNotIn(str(self.root), json.dumps(result))
+
+    def test_certificate_inventory_reports_incomplete_results(self):
+        self.write("www/httpd-cert/team/broken.crt", "broken")
+        key = self.write("private/privkey1.pem", "not a certificate")
+        (panel.WEB / "httpd-cert/team/linked.crt").symlink_to(key)
+        self.run_command.return_value.returncode = 1
+        result = panel.handle({"action": "certificates"})
+        self.assertEqual(result["certificates"], [])
+        self.assertEqual(result["skipped"], 2)
+        self.run_command.assert_called_once()
+        self.assertTrue(self.run_command.call_args.args[0][3].endswith("/broken.crt"))
+        with patch.object(panel.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(panel.Problem, "OpenSSL"):
+                panel.handle({"action": "certificates"})
+
     def test_apache_wrapper_and_module(self):
         self.write("etc/apache2/mods-enabled/php8.3.load", "")
         self.write("etc/apache2/conf/vhosts/owner/example.conf", """

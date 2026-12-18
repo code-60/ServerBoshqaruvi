@@ -357,16 +357,28 @@ def merge_sites(records):
                    tls=group["tls"], certs=group["certs"])
 
 
-def certificate_expiry(value):
-    # Only read a public certificate explicitly referenced by a virtual host.
+def public_certificate_name(path):
+    return (path.suffix.lower() in {".crt", ".cer", ".crtca", ".pem"}
+            and not re.search(r"(^|[._-])(?:priv(?:ate)?)?key\d*($|[._-])", path.stem.lower()))
+
+
+def public_certificate_path(value):
     filename = clean_path(value)
-    if not filename:
+    if not filename or not public_certificate_name(Path(filename)):
         return None
     try:
         path = Path(filename).resolve(strict=True)
-        if (path.suffix.lower() not in {".crt", ".cer", ".crtca", ".pem"}
-                or re.search(r"(^|[._-])(?:priv(?:ate)?)?key\d*($|[._-])", path.stem.lower())
-                or not path.is_file() or path.stat().st_size > 2_000_000):
+        if public_certificate_name(path) and path.is_file() and path.stat().st_size <= 2_000_000:
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def certificate_expiry(value):
+    try:
+        path = public_certificate_path(value)
+        if not path:
             return None
         result = run(["openssl", "x509", "-in", str(path), "-noout", "-enddate"],
                      check=False, timeout=4, stdin=subprocess.DEVNULL)
@@ -377,7 +389,7 @@ def certificate_expiry(value):
     return None
 
 
-def virtual_hosts(*, details=False, skipped=None):
+def virtual_hosts(*, details=False, skipped=None, certificate_files=None):
     managed, external = [], []
     pools = php_pools() if details else {}
     for folder, mask, engine in site_files():
@@ -395,6 +407,9 @@ def virtual_hosts(*, details=False, skipped=None):
                 sections = nginx_servers(raw) if engine == "Nginx" else apache_servers(raw)
                 initial_count = len(external)
                 for config in sections:
+                    if certificate_files is not None:
+                        # Even the default virtual host may have a certificate and no DNS name.
+                        certificate_files.update(config["ssl_certificate"] + config["sslcertificatefile"])
                     site = external_site(config, engine, path, pools)
                     if site:
                         external.append(site)
@@ -407,6 +422,8 @@ def virtual_hosts(*, details=False, skipped=None):
     expiry = {}
     for site in hosts:
         files = site.pop("certs")
+        if certificate_files is not None and site["managed"]:
+            certificate_files.update(files)
         if details and files:
             for value in files:
                 if value not in expiry:
@@ -525,7 +542,68 @@ def configure_site(request):
     return apply_site(site, create)
 
 
+def certificate_info(path):
+    # Inspect only the leaf, even for full chains. Do not return the PEM or the full subject.
+    info = run(["openssl", "x509", "-in", str(path), "-noout", "-dates", "-sha256", "-fingerprint",
+                "-subject", "-nameopt", "sep_multiline,sname,esc_ctrl", "-ext", "subjectAltName"],
+               check=False, timeout=4, stdin=subprocess.DEVNULL)
+    if info.returncode:
+        raise ValueError("Unreadable certificate")
+    text = info.stdout
+    start = re.search(r"(?m)^notBefore=(.+)$", text)
+    end = re.search(r"(?m)^notAfter=(.+)$", text)
+    fingerprint = re.search(r"(?im)^sha256 fingerprint=((?:[0-9a-f]{2}:){31}[0-9a-f]{2})$", text)
+    if not (start and end and fingerprint):
+        raise ValueError("Invalid certificate")
+    alt_names = text.partition("X509v3 Subject Alternative Name:")[2]
+    names = re.findall(r"DNS:([^,\s]+)", alt_names)
+    if not alt_names:
+        names = re.findall(r"(?m)^\s*CN=([^\n]+)$", text)
+    domains = sorted({name.lower().rstrip(".") for name in names
+                      if DOMAIN.fullmatch(name.lower().rstrip(".").removeprefix("*."))})
+    return dict(id=fingerprint[1].replace(":", "").lower(), domains=domains,
+                starts=ssl.cert_time_to_seconds(start[1]), expires=ssl.cert_time_to_seconds(end[1]))
+
+
+def certificate_inventory():
+    require(shutil.which("openssl"), "Для чтения сертификатов нужен OpenSSL.")
+    references = set()
+    skipped = []
+    virtual_hosts(skipped=skipped, certificate_files=references)
+    # Inspect both forms. They can differ during a renewal, and one may be missing.
+    paths = {}
+    for path in sorted((WEB / "httpd-cert").rglob("*")):
+        if public_certificate_name(path):
+            paths[str(path)] = path.stem
+    for filename in ("cert.pem", "fullchain.pem"):
+        for path in sorted(CERTS.glob("*/" + filename)):
+            paths[str(path)] = path.parent.name
+    for value in sorted(references):
+        paths.setdefault(value, Path(value).stem)
+
+    seen = set()
+    certificates = {}
+    for value, label in paths.items():
+        path = public_certificate_path(value)
+        if path is None:
+            skipped.append(value)
+            continue
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            cert = certificate_info(path)
+        except (OSError, Problem, ValueError, OverflowError):
+            skipped.append(value)
+            continue
+        cert["name"] = label
+        certificates.setdefault(cert["id"], cert)
+    items = sorted(certificates.values(), key=lambda cert: (cert["expires"], cert["name"], cert["id"]))
+    return dict(certificates=items, skipped=len(skipped), readOnly=True)
+
+
 def available_certificates():
+    # Only for pre-existing Certbot management operations, never for the SSL list.
     result = []
     for folder in sorted(CERTS.glob("*")):
         if (not folder.is_dir() or folder.is_symlink()
@@ -785,9 +863,7 @@ def handle(req):
     if action in ("createSite", "editSite"):
         return configure_site(req)
     if action == "certificates":
-        response = site_inventory()
-        response.update(certificates=available_certificates(), certbot=bool(shutil.which("certbot")))
-        return response
+        return certificate_inventory()
     if action in ("issue", "attach", "detach", "renew"):
         return update_tls(req)
     if action == "services":

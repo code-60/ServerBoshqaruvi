@@ -94,15 +94,18 @@ struct HostingResponse: Decodable, Sendable {
         var id: String { name }
     }
     struct Certificate: Decodable, Identifiable {
-        let name: String
-        let expires: TimeInterval
+        let id, name: String
+        let starts, expires: TimeInterval
         let domains: [String]
-        var id: String { name }
-        var validity: String { Self.validity(expires) }
+        var period: String { Self.dateLabel(starts) + " — " + Self.dateLabel(expires) }
+
+        private static func dateLabel(_ value: TimeInterval) -> String {
+            Date(timeIntervalSince1970: value)
+                .formatted(.dateTime.day().month(.wide).year().locale(Locale(identifier: "ru_RU")))
+        }
+
         static func validity(_ expires: TimeInterval) -> String {
-            let date = Date(timeIntervalSince1970: expires)
-            let label = date.formatted(.dateTime.day().month(.wide).year().locale(Locale(identifier: "ru_RU")))
-            return (date > Date() ? "До " : "Истёк ") + label
+            (expires > Date().timeIntervalSince1970 ? "До " : "Истёк ") + dateLabel(expires)
         }
     }
     struct Backup: Decodable, Identifiable {
@@ -125,6 +128,6 @@ struct HostingResponse: Decodable, Sendable {
     let backups: [Backup]?
     let certificates: [Certificate]?
     let modes: [String]?
-    let journal, certbot, readOnly: Bool?
+    let journal, readOnly: Bool?
     let skipped: Int?
 }
