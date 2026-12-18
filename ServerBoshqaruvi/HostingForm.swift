@@ -175,12 +175,12 @@ struct HostingForm: View {
             let sites = request.kind == "site"
             let response = try await connection.manage(.init(action: sites ? .sites : .databases))
             try Task.checkCancellation()
-            if sites {
+            if sites && response.readOnly == false {
                 for site in response.sites ?? [] where site.path.hasPrefix("/var/www/") || site.path.hasPrefix("/srv/www/") {
                     let source = Source(name: site.name, path: site.path)
                     if !sources.contains(where: { $0.id == source.id }) { sources.append(source) }
                 }
-            } else {
+            } else if !sites {
                 sources = (response.databases ?? []).map { Source(name: $0.name, path: "") }
             }
             sourceID = sources.first?.id ?? ""

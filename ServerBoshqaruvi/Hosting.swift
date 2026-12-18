@@ -70,8 +70,19 @@ struct HostingRequest: Encodable, Identifiable, Sendable {
 struct HostingResponse: Decodable, Sendable {
     struct Site: Decodable, Identifiable {
         let name, engine, path, mode, certificate: String
-        let active, managed: Bool
+        let active, managed, tls: Bool
+        let aliases: [String]
+        let expires: TimeInterval?
         var id: String { [engine, name, path, String(managed)].joined(separator: "\n") }
+        var phpLabel: String {
+            if !mode.isEmpty { return "PHP " + mode }
+            return managed ? "Статика" : "PHP не определён"
+        }
+        var sslLabel: String {
+            if let expires { return "SSL · " + Certificate.validity(expires) }
+            if tls { return "SSL · срок неизвестен" }
+            return managed ? "HTTP" : "SSL не обнаружен"
+        }
     }
     struct Database: Decodable, Identifiable {
         let name: String
@@ -87,7 +98,8 @@ struct HostingResponse: Decodable, Sendable {
         let expires: TimeInterval
         let domains: [String]
         var id: String { name }
-        var validity: String {
+        var validity: String { Self.validity(expires) }
+        static func validity(_ expires: TimeInterval) -> String {
             let date = Date(timeIntervalSince1970: expires)
             let label = date.formatted(.dateTime.day().month(.wide).year().locale(Locale(identifier: "ru_RU")))
             return (date > Date() ? "До " : "Истёк ") + label
@@ -113,5 +125,6 @@ struct HostingResponse: Decodable, Sendable {
     let backups: [Backup]?
     let certificates: [Certificate]?
     let modes: [String]?
-    let journal, certbot: Bool?
+    let journal, certbot, readOnly: Bool?
+    let skipped: Int?
 }

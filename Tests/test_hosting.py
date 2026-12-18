@@ -17,7 +17,7 @@ class HostingTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
         self.enterContext(patch.multiple(
-            panel, ENABLED=root / "nginx" / "sites-enabled",
+            panel, ETC=root, OPT=root / "opt", MGRCTL=root / "mgrctl", ENABLED=root / "nginx" / "sites-enabled",
             WEB=root / "www", CERTS=root / "letsencrypt" / "live",
             BACKUPS=root / "backups",
         ))
@@ -108,6 +108,162 @@ class HostingTests(unittest.TestCase):
             self.run_command.return_value.stdout = "line\n"
             self.assertEqual(panel.journal("nginx"), {"detail": "line\n"})
             self.assertEqual(self.run_command.call_args.args[0][:5], ["journalctl", "--no-pager", "-q", "-u", "nginx"])
+
+
+class SiteInventoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        etc = self.root / "etc"
+        self.enterContext(patch.multiple(
+            panel, ETC=etc, OPT=self.root / "opt", MGRCTL=self.root / "mgrctl",
+            ENABLED=etc / "nginx/sites-enabled", WEB=self.root / "www",
+            CERTS=self.root / "live", BACKUPS=self.root / "backups",
+        ))
+        self.run_command = self.enterContext(patch.object(panel, "run"))
+        self.enterContext(patch.object(panel, "php_modes", return_value=["8.3", "8.4", "8.5"]))
+
+    def write(self, name, body):
+        path = self.root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(body)
+        return path
+
+    def test_ispmanager_inventory_and_read_only(self):
+        self.write("mgrctl", "")
+        cert = self.write("www/httpd-cert/user/shop.crtca", "public test certificate")
+        self.write("etc/nginx/vhosts/user/shop.test.conf", """
+            server { listen 80; server_name shop.test www.shop.test; return 301 https://$host$request_uri; }
+            server {
+                listen 443 ssl;
+                server_name WWW.shop.test shop.test;
+                set $root_path "/var/www/user/data/www/shop.test";
+                location /.well-known { root /special; }
+                root $root_path;
+                ssl_certificate "%s";
+                ssl_certificate_key /private/example.key;
+                # server_name ignore.test;
+            }
+        """ % cert)
+        self.write("etc/apache2/vhosts/user/shop.test.conf", """
+            <VirtualHost 127.0.0.1:8080>
+                ServerName shop.test:8080
+                ServerAlias alias.test *.shop.test
+                DocumentRoot "/var/www/user/data/www/shop.test/"
+                SetHandler "proxy:unix:/var/run/php/php8.4-fpm.sock|fcgi://localhost"
+            </VirtualHost>
+        """)
+        self.run_command.return_value.returncode = 0
+        self.run_command.return_value.stdout = "notAfter=Jan  1 00:00:00 2030 GMT\n"
+        with patch.object(panel, "control") as control, patch.object(panel, "atomic_write") as write:
+            response = panel.handle({"action": "sites"})
+            control.assert_not_called()
+            write.assert_not_called()
+        self.assertTrue(response["readOnly"])
+        self.assertIn("ispmanager", response["warning"])
+        self.assertEqual(response["skipped"], 0)
+        self.assertNotIn("/private/", json.dumps(response))
+        self.assertNotIn(str(cert), json.dumps(response))
+        site, = response["sites"]
+        self.assertEqual(site["name"], "shop.test")
+        self.assertEqual(site["aliases"], ["*.shop.test", "alias.test", "www.shop.test"])
+        self.assertEqual(site["engine"], "Nginx + Apache")
+        self.assertEqual(site["path"], "/var/www/user/data/www/shop.test")
+        self.assertEqual(site["mode"], "8.4")
+        self.assertTrue(site["tls"])
+        self.assertEqual(site["expires"], 1893456000)
+        self.run_command.assert_called_once()
+        self.assertEqual(self.run_command.call_args.args[0],
+                         ["openssl", "x509", "-in", str(cert), "-noout", "-enddate"])
+        for action in ("createSite", "editSite", "attach", "renew", "backup"):
+            with self.assertRaises(panel.Problem):
+                panel.handle(dict(action=action, name="shop.test", kind="site"))
+        self.assertFalse(panel.BACKUPS.exists())
+        self.run_command.assert_called_once()
+
+    def test_match_version_by_endpoint_and_not_installed_versions(self):
+        self.write("etc/php/8.5/fpm/pool.d/pool.d/site.d/a.conf", "[a]\nlisten = /var/www/php-fpm/$pool.sock")
+        self.write("opt/php83/etc/php-fpm.d/user.d/b.conf", "[b]\nlisten = 127.0.0.1:9071 ; b")
+        self.write("etc/nginx/conf.d/test.conf", """
+            server { server_name a.test; location @php { fastcgi_pass unix:/var/www/php-fpm/a.sock; } }
+            server { server_name b.test; location / { fastcgi_pass 127.0.0.1:9071; } }
+            server { server_name c.test; root /srv/$host; fastcgi_pass unix:/run/unmapped.sock; }
+            server { server_name d.test; fastcgi_pass unix:/run/php/php8.4-fpm.sock; }
+        """)
+        response = panel.site_inventory()
+        self.assertFalse(response["readOnly"])
+        self.assertEqual([site["mode"] for site in response["sites"]], ["8.5", "8.3", "", "8.4"])
+        self.assertEqual(response["sites"][2]["path"], "")
+        self.assertTrue(all(not site["tls"] for site in response["sites"]))
+        self.run_command.assert_not_called()
+
+    def test_variable_root_redirect_and_skipped_vhost(self):
+        self.write("etc/nginx/vhosts/team/site.conf", """
+            server { server_name www.site.test site.test; return 301 https://site.test; }
+            server {
+                server_name site.test;
+                set $root_path "/var/www/team/data/www/site.test";
+                root ${root_path}/public;
+            }
+        """)
+        self.write("etc/nginx/vhosts/team/unknown.conf", "server { server_name $host; }")
+        result = panel.site_inventory()
+        self.assertEqual(result["skipped"], 1)
+        site, = result["sites"]
+        self.assertEqual(site["name"], "site.test")
+        self.assertEqual(site["path"], "/var/www/team/data/www/site.test/public")
+        self.assertEqual(site["aliases"], ["www.site.test"])
+
+    def test_separate_roots_and_unavailable_ssl(self):
+        self.write("etc/nginx/sites-enabled/one", """
+            server { server_name app.test; root /var/www/public; listen 443 ssl; ssl_certificate /missing.crt; }
+            server { server_name app.test; root /var/www/preview; }
+        """)
+        self.write("etc/nginx/sites-enabled/large", " " * 2_000_001)
+        result = panel.site_inventory()
+        self.assertEqual(result["skipped"], 1)
+        preview, public = result["sites"]
+        self.assertFalse(preview["tls"])
+        self.assertTrue(public["tls"])
+        self.assertNotIn("expires", public)
+        self.run_command.assert_not_called()
+
+    def test_apache_wrapper_and_module(self):
+        self.write("etc/apache2/mods-enabled/php8.3.load", "")
+        self.write("etc/apache2/conf/vhosts/owner/example.conf", """
+            <VirtualHost *:80>
+                ServerName first.test
+                FCGIWrapper /var/www/php-bin-isp-php85/owner/php
+            </VirtualHost>
+            <VirtualHost *:443>
+                ServerName second.test
+                SSLEngine On
+                SetHandler application/x-httpd-php
+            </VirtualHost>
+        """)
+        first, second = panel.site_inventory()["sites"]
+        self.assertEqual(first["mode"], "8.5")
+        self.assertEqual(second["mode"], "8.3")
+        self.assertTrue(second["tls"])
+
+    def test_managed_site_and_alias_conflict(self):
+        self.write("etc/nginx/sites-enabled/sb-app.test.conf",
+                   panel.nginx_config("app.test", "8.3", True, "app.test").decode())
+        self.write("etc/apache2/sites-enabled/blog.conf", """
+            <VirtualHost *:80>
+                ServerName blog.test
+                ServerAlias www.blog.test
+            </VirtualHost>
+        """)
+        response = panel.site_inventory()
+        app, blog = response["sites"]
+        self.assertTrue(app["managed"] and app["tls"])
+        self.assertEqual(app["mode"], "8.3")
+        self.assertEqual(blog["aliases"], ["www.blog.test"])
+        with patch.object(panel, "check_web_stack"), patch.object(panel, "nginx_dump", return_value=""):
+            with self.assertRaisesRegex(panel.Problem, "уже используется"):
+                panel.handle(dict(action="createSite", name="www.blog.test"))
 
 
 if __name__ == "__main__":

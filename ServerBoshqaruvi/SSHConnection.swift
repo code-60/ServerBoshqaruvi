@@ -112,7 +112,7 @@ struct SSHConnection: Sendable {
         }
         var input = try Data(contentsOf: url)
         // Only the bundled program length enters the shell. All form values travel via stdin.
-        let command = "python3 -I -c 'import sys; exec(sys.stdin.buffer.read(\(input.count)))'"
+        let command = "python3 -IB -c 'import sys; exec(sys.stdin.buffer.read(\(input.count)))'"
         input.append(try JSONEncoder().encode(request))
         input.append(10)
         let output: String

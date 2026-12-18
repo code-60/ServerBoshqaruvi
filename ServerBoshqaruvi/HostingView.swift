@@ -37,7 +37,7 @@ struct HostingView: View {
                     Task { await refresh() }
                 }
                 .labelStyle(.iconOnly).help("Обновить").buttonStyle(DashboardActionStyle(colors: colors))
-                if page == .sites || page == .databases {
+                if (page == .sites && data?.readOnly == false) || page == .databases {
                     let newItem = HostingRequest(action: page == .sites ? .createSite : .createDatabase)
                     Button(newItem.title, systemImage: "plus") { form = newItem }
                         .buttonStyle(DashboardActionStyle(colors: colors, prominent: true))
@@ -145,39 +145,56 @@ struct HostingView: View {
 
     @ViewBuilder private func sites(_ response: HostingResponse) -> some View {
         let all = response.sites ?? []
-        let items = all.filter { matches($0.name) || matches($0.path) }
-        filterBar("Домены", count: all.count)
+        let items = all.filter { matches($0.name) || matches($0.path) || $0.aliases.contains(where: matches) }
+        filterBar(query.isEmpty ? "Всего сайтов" : "Найдено", count: items.count)
+        if let skipped = response.skipped, skipped > 0 {
+            notice("Пропущено конфигураций — \(skipped). Список может быть неполным.",
+                   icon: "exclamationmark.triangle", color: colors.chartGold)
+        }
         if items.isEmpty {
-            empty("Домены не найдены", symbol: "globe")
+            empty(query.isEmpty ? "Сайты не найдены" : "Нет совпадений", symbol: "globe")
         }
         ForEach(items) { site in
-            card(site.name, symbol: "globe", subtitle: site.path.isEmpty ? site.engine : site.path) {
-                HStack(spacing: 10) {
-                    state(site.managed ? (site.active ? "Включён" : "Приостановлен") : "Внешний", on: site.managed && site.active)
-                    Text(site.engine)
-                    if site.managed {
-                        Text(site.mode.isEmpty ? "Статика" : "PHP " + site.mode)
-                        if !site.certificate.isEmpty { Label("HTTPS", systemImage: "lock.fill") }
-                    }
-                    Spacer()
+            card(site.name, symbol: "globe", subtitle: site.path.isEmpty ? "Каталог не определён" : site.path) {
+                if !site.aliases.isEmpty {
+                    Text("Псевдонимы · " + site.aliases.joined(separator: ", "))
+                        .font(.callout).foregroundStyle(colors.secondary).textSelection(.enabled)
                 }
-                .font(.caption).foregroundStyle(colors.secondary)
-                HStack {
-                    if !site.path.isEmpty { fileButton(site.path) }
-                    if site.managed {
-                        Button("Настройки", systemImage: "slider.horizontal.3") {
-                            form = HostingRequest(action: .editSite, name: site.name, mode: site.mode, active: site.active)
-                        }.disabled(response.warning?.isEmpty == false)
-                        Button("SSL") { navigate(.certificates) }
-                    }
-                    if site.path.hasPrefix("/var/www/") || site.path.hasPrefix("/srv/www/") {
-                        Button("Бэкап", systemImage: "archivebox") {
-                            form = HostingRequest(action: .backup, name: site.name, kind: "site", target: site.path)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) { siteDetails(site) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 7) { siteDetails(site) }
+                }
+                .font(.callout).foregroundStyle(colors.secondary)
+                if response.readOnly == false {
+                    HStack {
+                        if !site.path.isEmpty { fileButton(site.path) }
+                        if site.managed {
+                            Button("Настройки", systemImage: "slider.horizontal.3") {
+                                form = HostingRequest(action: .editSite, name: site.name, mode: site.mode, active: site.active)
+                            }.disabled(response.warning?.isEmpty == false)
+                            Button("SSL") { navigate(.certificates) }
+                        }
+                        if site.path.hasPrefix("/var/www/") || site.path.hasPrefix("/srv/www/") {
+                            Button("Бэкап", systemImage: "archivebox") {
+                                form = HostingRequest(action: .backup, name: site.name, kind: "site", target: site.path)
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    @ViewBuilder private func siteDetails(_ site: HostingResponse.Site) -> some View {
+        if site.managed {
+            state(site.active ? "Включён" : "Приостановлен", on: site.active)
+        }
+        Text(site.engine)
+        Label(site.phpLabel, systemImage: "chevron.left.forwardslash.chevron.right")
+            .foregroundStyle(site.mode.isEmpty ? colors.secondary : colors.marker)
+        let expired = site.expires.map { $0 <= Date().timeIntervalSince1970 } ?? false
+        Label(site.sslLabel, systemImage: site.tls ? "lock.fill" : "lock.open")
+            .foregroundStyle(expired ? colors.error : (site.expires == nil ? colors.secondary : colors.success))
     }
 
     @ViewBuilder private func databases(_ response: HostingResponse) -> some View {

@@ -1,5 +1,6 @@
 """One request per SSH channel. Ubuntu 24.04, standard library only."""
 import datetime
+from collections import defaultdict
 import fcntl
 import hashlib
 import json
@@ -15,7 +16,10 @@ import tarfile
 import tempfile
 import uuid
 
-ENABLED = Path("/etc/nginx/sites-enabled")
+ETC = Path("/etc")
+OPT = Path("/opt")
+MGRCTL = Path("/usr/local/mgr5/sbin/mgrctl")
+ENABLED = ETC / "nginx/sites-enabled"
 WEB = Path("/var/www")
 CERTS = Path("/etc/letsencrypt/live")
 BACKUPS = Path("/var/backups/serverboshqaruvi")
@@ -175,42 +179,246 @@ def managed_config(path):
         return None
 
 
-def virtual_hosts():
-    hosts = []
-    for folder, mask, engine in ((ENABLED, "*", "Nginx"), (Path("/etc/nginx/conf.d"), "*.conf", "Nginx"),
-                                 (Path("/etc/apache2/sites-enabled"), "*.conf", "Apache")):
+def site_files():
+    yield ENABLED, "*", "Nginx"
+    yield ETC / "nginx/conf.d", "*.conf", "Nginx"
+    yield ETC / "apache2/sites-enabled", "*.conf", "Apache"
+    yield ETC / "nginx/vhosts", "**/*.conf", "Nginx"
+    for apache in [ETC / "apache2", *ETC.glob("apache2-isp@php[0-9]*")]:
+        for folder in ("vhosts", "conf/vhosts"):
+            yield apache / folder, "**/*.conf", "Apache"
+
+
+def read_config(path):
+    if not path.is_file() or path.stat().st_size > 2_000_000:
+        raise ValueError("Unsupported config")
+    return path.read_text(errors="replace")
+
+
+def clean_path(value):
+    value = value.strip().strip("'\"")
+    if value.startswith("/") and "$" not in value and ".." not in Path(value).parts and value.isprintable():
+        return str(Path(value))
+    return ""
+
+
+def endpoint(value):
+    return value.strip("'\"").removeprefix("unix:").replace("/var/run/", "/run/", 1)
+
+
+def php_pools():
+    # ispmanager often names the socket after the owner or domain, without a version.
+    pools = defaultdict(set)
+    folders = [(p, p.parents[1].name) for p in (ETC / "php").glob("*/fpm/pool.d")]
+    for folder in OPT.glob("php*/etc/php-fpm.d"):
+        match = re.fullmatch(r"php(\d)(\d+)", folder.parents[1].name)
+        if match:
+            folders.append((folder, ".".join(match.groups())))
+    for folder, version in folders:
+        if not re.fullmatch(r"\d+\.\d+", version):
+            continue
+        for file in folder.rglob("*.conf"):
+            try:
+                pool = ""
+                for line in read_config(file).splitlines():
+                    section = re.match(r"\s*\[([^\]]+)\]", line)
+                    if section:
+                        pool = section[1]
+                    listen = re.match(r"\s*listen\s*=\s*([^;#\s]+)", line)
+                    if listen:
+                        pools[endpoint(listen[1].replace("$pool", pool))].add(version)
+            except (OSError, ValueError):
+                continue
+    return pools
+
+
+def php_versions(config, pools, file):
+    versions = set()
+    handlers = config["fastcgi_pass"] + config["sethandler"] + config["proxypassmatch"]
+    for handler in handlers:
+        address = re.search(r"unix:([^|\s\"']+)|fcgi://([^/\s]+)", handler)
+        target = endpoint((address[1] or address[2]) if address else handler)
+        if target in pools:
+            versions.update(pools[target])
+        elif match := re.search(r"/php(\d+\.\d+)-fpm\.sock$", target):
+            versions.add(match[1])
+    for directive in config["fcgiwrapper"] + config["fcgidwrapper"] + config["scriptalias"] + [str(file)]:
+        if match := re.search(r"/(?:php-bin-isp-php|opt/php|apache2-isp@php)(\d)(\d+)/", directive):
+            versions.add(".".join(match.groups()))
+    if not versions and any("x-httpd-php" in line for line in handlers + config["addtype"] + config["addhandler"]):
+        for path in (ETC / "apache2/mods-enabled").glob("php*.load"):
+            if match := re.fullmatch(r"php(\d+\.\d+)\.load", path.name):
+                versions.add(match[1])
+    return versions
+
+
+def nginx_servers(raw):
+    # Keep only server-level settings and nested FastCGI targets. Location roots
+    # (e.g. ACME challenges) must never replace the site's document root.
+    tokens = r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;{}#'"]+|[;{}]"""
+    raw = re.sub(r"\$\{(\w+)\}", r"$\1", raw)
+    words = []
+    depth = 0
+    server = None
+    for part in re.finditer(tokens, raw):
+        token = part[0]
+        if token.startswith("#"):
+            continue
+        if token == "{":
+            if words == ["server"] and server is None:
+                server = defaultdict(list)
+                depth = 1
+            elif server is not None:
+                depth += 1
+        elif token == "}":
+            if server is not None:
+                depth -= 1
+                if depth == 0:
+                    yield server
+                    server = None
+        elif token == ";":
+            if server is not None and len(words) > 1 and (depth == 1 or words[0] == "fastcgi_pass"):
+                server[words[0]].append(" ".join(words[1:]))
+        else:
+            words.append(token.strip("'\""))
+            continue
+        words.clear()
+
+
+def apache_servers(raw):
+    raw = re.sub(r"(?m)^\s*#.*$", "", raw)
+    for section in re.findall(r"(?is)<VirtualHost\b[^>]*>(.*?)</VirtualHost\s*>", raw):
+        config = defaultdict(list)
+        for key, value in re.findall(r"(?m)^[ \t]*(\w+)[ \t]+(.+)$", section):
+            config[key.lower()].append(value.strip().strip("'\""))
+        yield config
+
+
+def external_site(config, engine, file, pools):
+    names = []
+    for group in config["server_name"] + config["servername"] + config["serveralias"]:
+        for item in group.split():
+            name = re.sub(r":\d+$", "", item.strip("'\"")).lower().rstrip(".")
+            if DOMAIN.fullmatch(name.removeprefix("*.")) and name not in names:
+                names.append(name)
+    if not names:
+        return None
+    name = file.stem.lower() if file.stem.lower() in names else names[0]
+    roots = config["root"] + config["documentroot"]
+    root = roots[0] if roots else ""
+    for assignment in config["set"]:
+        variable, _, value = assignment.partition(" ")
+        if variable.startswith("$") and (root == variable or root.startswith(variable + "/")):
+            root = value + root[len(variable):]
+    certs = config["ssl_certificate"] + config["sslcertificatefile"]
+    tls = bool(certs or "on" in config["ssl"] or any(v.lower() == "on" for v in config["sslengine"])
+               or any("ssl" in line.split() for line in config["listen"]))
+    return dict(name=name, aliases=set(names) - {name}, path=clean_path(root), engines={engine},
+                versions=php_versions(config, pools, file), tls=tls, certs=set(certs))
+
+
+def merge_sites(records):
+    # Attach redirects without a root only when there is one possible target.
+    groups = []
+    by_name = defaultdict(list)
+    for site in sorted(records, key=lambda s: (not s["path"], -len(s["aliases"]))):
+        matches = [other for other in by_name[site["name"]]
+                   if not site["path"] or site["path"] == other["path"]]
+        if not matches:
+            # A redirect or backend may list the www alias before the primary name.
+            matches = [other for alias in site["aliases"] for other in by_name[alias]
+                       if other["name"] == alias and (not site["path"] or site["path"] == other["path"])]
+        if len(matches) > 1:
+            matches = [other for other in matches if other["path"] == site["path"]]
+        if len(matches) == 1:
+            group = matches[0]
+            for key in ("engines", "versions", "certs", "aliases"):
+                group[key].update(site[key])
+            group["aliases"].add(site["name"])
+            group["aliases"].discard(group["name"])
+            group["tls"] |= site["tls"]
+        else:
+            group = site
+            groups.append(group)
+        for name in {group["name"], *group["aliases"]}:
+            if group not in by_name[name]:
+                by_name[name].append(group)
+    for group in groups:
+        versions = group["versions"]
+        yield dict(name=group["name"], aliases=sorted(group["aliases"]), path=group["path"],
+                   engine=" + ".join(sorted(group["engines"], reverse=True)), managed=False, active=True,
+                   mode=next(iter(versions)) if len(versions) == 1 else "", certificate="",
+                   tls=group["tls"], certs=group["certs"])
+
+
+def certificate_expiry(value):
+    # Only read a public certificate explicitly referenced by a virtual host.
+    filename = clean_path(value)
+    if not filename:
+        return None
+    try:
+        path = Path(filename).resolve(strict=True)
+        if (path.suffix.lower() not in {".crt", ".cer", ".crtca", ".pem"}
+                or re.search(r"(^|[._-])(?:priv(?:ate)?)?key\d*($|[._-])", path.stem.lower())
+                or not path.is_file() or path.stat().st_size > 2_000_000):
+            return None
+        result = run(["openssl", "x509", "-in", str(path), "-noout", "-enddate"],
+                     check=False, timeout=4, stdin=subprocess.DEVNULL)
+        if result.returncode == 0 and result.stdout.startswith("notAfter="):
+            return ssl.cert_time_to_seconds(result.stdout.strip().removeprefix("notAfter="))
+    except (Problem, OSError, ValueError, OverflowError, RuntimeError):
+        pass
+    return None
+
+
+def virtual_hosts(*, details=False, skipped=None):
+    managed, external = [], []
+    pools = php_pools() if details else {}
+    for folder, mask, engine in site_files():
         for path in sorted(folder.glob(mask)):
-            if not path.is_file() or path.stat().st_size > 2_000_000:
-                continue
-            managed = managed_config(path)
-            if managed:
-                hosts.append(managed)
-                continue
-            raw = re.sub(r"(?m)#.*$", "", path.read_text(errors="replace"))
-            if engine == "Nginx":
-                sections = re.split(r"(?m)^\s*server\s*\{", raw)
-                names = r"(?m)^\s*server_name\s+([^;{}]+);"
-                root = r"(?m)^\s*root\s+([^;{}]+);"
-            else:
-                sections = re.split(r"(?i)<VirtualHost\b[^>]*>", raw)
-                names = r"(?im)^\s*Server(?:Name|Alias)[ \t]+(.+)$"
-                root = r"(?im)^\s*DocumentRoot[ \t]+(.+)$"
-            for section in sections:
-                match = re.search(root, section)
-                directory = match.group(1).strip().strip('"') if match else ""
-                for group in re.findall(names, section):
-                    for item in group.split():
-                        name = item.strip('"').lower()
-                        if DOMAIN.fullmatch(name):
-                            hosts.append(dict(name=name, path=directory if directory.startswith("/") else "",
-                                              engine=engine, managed=False, mode="", active=True, certificate=""))
-    unique = {(x["name"], x["engine"], x["path"], x["managed"]): x for x in hosts}
-    return sorted(unique.values(), key=lambda x: x["name"])
+            try:
+                if path.is_dir():
+                    continue
+                owned = managed_config(path) if folder == ENABLED else None
+                if owned:
+                    cert = owned["certificate"]
+                    owned.update(aliases=[], tls=bool(cert), certs={str(CERTS / cert / "fullchain.pem")} if cert else set())
+                    managed.append(owned)
+                    continue
+                raw = read_config(path)
+                sections = nginx_servers(raw) if engine == "Nginx" else apache_servers(raw)
+                initial_count = len(external)
+                for config in sections:
+                    site = external_site(config, engine, path, pools)
+                    if site:
+                        external.append(site)
+                if folder.name == "vhosts" and len(external) == initial_count and skipped is not None:
+                    skipped.append(path)
+            except (OSError, ValueError):
+                if skipped is not None:
+                    skipped.append(path)
+    hosts = managed + list(merge_sites(external))
+    expiry = {}
+    for site in hosts:
+        files = site.pop("certs")
+        if details and files:
+            for value in files:
+                if value not in expiry:
+                    expiry[value] = certificate_expiry(value)
+            if all(expiry[value] is not None for value in files):
+                site["expires"] = min(expiry[value] for value in files)
+    return sorted(hosts, key=lambda x: (x["name"], x["path"]))
+
+
+def sites_read_only():
+    return MGRCTL.exists() or any(next(folder.glob(mask), None) is not None
+                                   for folder, mask, _ in site_files() if folder.name == "vhosts")
 
 
 def check_web_stack():
+    require(not sites_read_only(), "Сайты доступны только для чтения.")
     require(ENABLED.is_dir() and shutil.which("nginx"), "Требуется Nginx с каталогом /etc/nginx/sites-enabled.")
-    require(not any(Path(p).exists() for p in ("/usr/local/mgr5/sbin/mgrctl", "/usr/local/psa",
+    require(not any(Path(p).exists() for p in ("/usr/local/psa",
             "/usr/local/hestia", "/usr/local/cpanel", "/usr/local/vesta")),
             "Конфигурацией управляет другая панель. Измените сайт через неё.")
     require(WEB.resolve() == WEB and ENABLED.resolve() == ENABLED, "Проверка путей конфигурации не пройдена.")
@@ -222,7 +430,12 @@ def site_inventory():
         check_web_stack()
     except Problem as error:
         warning = str(error)
-    return dict(sites=virtual_hosts(), modes=php_modes(), warning=warning)
+    if MGRCTL.exists():
+        warning = "Сайтами управляет ispmanager. Доступен только просмотр."
+    skipped = []
+    sites = virtual_hosts(details=True, skipped=skipped)
+    return dict(sites=sites, modes=php_modes(), warning=warning, readOnly=sites_read_only(),
+                skipped=len(skipped))
 
 
 def managed_site(domain):
@@ -248,7 +461,7 @@ def apply_site(site, create=False):
     previous = None
     current = nginx_dump()
     if create:
-        hosts = {item["name"] for item in virtual_hosts()}
+        hosts = {domain for item in virtual_hosts() for domain in [item["name"], *item["aliases"]]}
         for group in re.findall(r"(?m)^\s*server_name\s+([^;{}]+);", current):
             hosts.update(item.strip('"').lower() for item in group.split())
         require(name not in hosts and not os.path.lexists(path), "Домен или файл конфигурации уже используется.")
@@ -496,6 +709,8 @@ def site_source(name, requested):
 
 
 def create_backup(kind, name, requested):
+    if kind == "site":
+        require(not sites_read_only(), "Сайты доступны только для чтения.")
     backup_store()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     target = BACKUPS / (stamp + "-" + uuid.uuid4().hex[:12])
