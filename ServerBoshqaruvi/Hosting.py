@@ -1,7 +1,6 @@
 """One request per SSH channel. Ubuntu 24.04, standard library only."""
 import datetime
 import time
-import xml.etree.ElementTree as ET
 from collections import defaultdict
 import fcntl
 import hashlib
@@ -20,7 +19,7 @@ import uuid
 
 ETC = Path("/etc")
 OPT = Path("/opt")
-MGRCTL = Path("/usr/local/mgr5/sbin/mgrctl")
+PANEL_DIR = Path("/usr/local/mgr5")
 ISP_APACHE = re.compile(r"apache2-isp[-@]php([0-9])([0-9]+)")
 ENABLED = ETC / "nginx/sites-enabled"
 WEB = Path("/var/www")
@@ -34,10 +33,6 @@ SYSTEMD = Path("/run/systemd/system").is_dir()
 
 class Problem(Exception):
     pass
-
-
-class UnconfirmedChange(Problem):
-    """The panel may have received a mutation, but did not confirm its outcome."""
 
 
 def require(condition, message):
@@ -426,7 +421,8 @@ def virtual_hosts(*, details=False, skipped=None, certificate_files=None):
                 for config in sections:
                     if certificate_files is not None:
                         # Even the default virtual host may have a certificate and no DNS name.
-                        certificate_files.update(config["ssl_certificate"] + config["sslcertificatefile"])
+                        for value in config["ssl_certificate"] + config["sslcertificatefile"]:
+                            certificate_files.setdefault(value, set())
                     site = external_site(config, engine, path, pools)
                     if site:
                         external.append(site)
@@ -439,12 +435,9 @@ def virtual_hosts(*, details=False, skipped=None, certificate_files=None):
     expiry = {}
     for site in hosts:
         files = site.pop("certs")
-        if MGRCTL.exists() and files:
-            labels = {Path(v).stem for v in files if Path(v).parent.parent == WEB / "httpd-cert"}
-            if len(labels) == 1:
-                site["certificate"] = labels.pop()
-        if certificate_files is not None and site["managed"]:
-            certificate_files.update(files)
+        if certificate_files is not None:
+            for value in files:
+                certificate_files.setdefault(value, set()).add(site["name"])
         if details and files:
             for value in files:
                 if value not in expiry:
@@ -455,12 +448,13 @@ def virtual_hosts(*, details=False, skipped=None, certificate_files=None):
 
 
 def sites_read_only():
-    return MGRCTL.exists() or any(next(folder.glob(mask), None) is not None
-                                   for folder, mask, _ in site_files() if folder.name == "vhosts")
+    return PANEL_DIR.exists() or any(next(folder.glob(mask), None) is not None
+                                      for folder, mask, _ in site_files() if folder.name == "vhosts")
 
 
 def check_web_stack():
-    require(not sites_read_only(), "Сайты доступны только для чтения.")
+    require(not sites_read_only(),
+            "Обнаружена внешняя конфигурация хостинга. Сайты и SSL доступны только для чтения.")
     require(ENABLED.is_dir() and shutil.which("nginx"), "Требуется Nginx с каталогом /etc/nginx/sites-enabled.")
     require(not any(Path(p).exists() for p in ("/usr/local/psa",
             "/usr/local/hestia", "/usr/local/cpanel", "/usr/local/vesta")),
@@ -468,173 +462,18 @@ def check_web_stack():
     require(WEB.resolve() == WEB and ENABLED.resolve() == ENABLED, "Проверка путей конфигурации не пройдена.")
 
 
-def isp_call(function, *, change=False, **params):
-    # Local API uses the SSH user's privileges. Never send a password or return raw panel XML.
-    require(MGRCTL.is_file() and os.access(MGRCTL, os.X_OK), "Клиент ispmanager недоступен.")
-    argv = [str(MGRCTL), "-m", "ispmgr", "-o", "xml", function]
-    argv.extend(f"{key}={value}" for key, value in params.items())
-    try:
-        result = run(argv, check=False, timeout=90 if change else 12, stdin=subprocess.DEVNULL)
-        root = ET.fromstring(result.stdout)
-    except (Problem, OSError, ET.ParseError) as error:
-        if change:
-            raise UnconfirmedChange("Нет ответа ispmanager. Закройте форму и обновите список перед повтором.") from error
-        raise Problem("API ispmanager не отвечает. Доступен только просмотр.") from error
-    require(root.find(".//error") is None,
-            f"ispmanager отклонил запрос {function}. Проверьте права и настройки панели.")
-    valid = result.returncode == 0 and root.tag == "doc"
-    if change and (not valid or root.find("ok") is None):
-        raise UnconfirmedChange("ispmanager не подтвердил результат. Проверьте состояние в панели перед повтором.")
-    require(valid, "Не удалось прочитать данные ispmanager. Доступен только просмотр.")
-    return root
-
-
-def isp_items(function):
-    flags = {"active", "disabled", "suspended", "letsencrypt"}
-    return [{field.tag: (field.text or ("on" if field.tag in flags else "")).strip() for field in node}
-            for node in isp_call(function).findall("elem")]
-
-
-def valid_owner(owner):
-    return bool(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", owner)) and owner != "root"
-
-
-def isp_sites(sites):
-    records = isp_items("webdomain")
-    owners = set()
-    for row in records:
-        name = row.get("name", "").lower()
-        owner = row.get("owner", "")
-        if not DOMAIN.fullmatch(name) or not valid_owner(owner):
-            continue
-        owners.add(owner)
-        matches = [s for s in sites if s["name"] == name]
-        if len(matches) > 1 or sum(r.get("name", "").lower() == name for r in records) != 1:
-            continue
-        if matches:
-            site = matches[0]
-        else:
-            site = dict(name=name, engine="ispmanager", aliases=[], path=clean_path(row.get("docroot", "")),
-                        managed=False, tls=False, certificate="", mode="", active=True)
-            sites.append(site)
-        site["owner"] = owner
-        site["managed"] = False
-        if "active" in row or "disabled" in row or "suspended" in row:
-            site["active"] = (row.get("active", "on") in ("on", "yes", "1", "true")
-                              and row.get("disabled", "off") == "off" and row.get("suspended", "off") == "off")
-            site["stateKnown"] = True
-        if not site["mode"]:
-            version = re.search(r"\b(\d+\.\d+)", row.get("php_version", ""))
-            if version:
-                site["mode"] = version[1]
-        cert = row.get("ssl_cert", "")
-        if cert and cert not in ("off", "ssl_not_used") and re.fullmatch(r"[\w.-]+", cert):
-            site.update(certificate=cert, tls=True)
-    try:
-        owners.update(row["name"] for row in isp_items("user") if valid_owner(row.get("name", ""))
-                      and row.get("disabled", "off") == "off")
-    except Problem:
-        if not owners:
-            raise
-    require(owners, "В ispmanager не найден доступный владелец сайта. Доступен только просмотр.")
-    sites.sort(key=lambda site: site["name"])
-    return sorted(owners)
-
-
-def covers_domain(pattern, name):
-    pattern = pattern.lower()
-    return pattern == name or (pattern.startswith("*.") and name.partition(".")[2] == pattern[2:])
-
-
-def isp_change(req):
-    name, owner = req["name"].strip().lower(), req.get("owner", "")
-    action = req["action"]
-    require(DOMAIN.fullmatch(name) and valid_owner(owner), "Проверьте домен и владельца сайта.")
-    sites = virtual_hosts()
-    owners = isp_sites(sites)
-    if action == "createSite":
-        require(owner in owners, "Владелец не найден в ispmanager. Обновите список сайтов.")
-        require(not any(covers_domain(d, name) for s in sites for d in [s["name"], *s["aliases"]]),
-                "Домен уже используется сайтом или его псевдонимом.")
-        isp_call("site.edit", change=True, site_name=name, site_owner=owner,
-                 site_home="www/" + name, site_ssl_cert="ssl_not_used",
-                 site_php_mode="php_not_used", lp_db_source="db_not_use", sok="ok")
-        return dict(message=f"ispmanager подтвердил создание сайта {name}.")
-    site = next((s for s in sites if s["name"] == name and s.get("owner") == owner), None)
-    require(site, "Сайт или владелец изменился в ispmanager. Обновите список.")
-    if action == "editSite":
-        require(type(req.get("active")) is bool, "Укажите состояние публикации.")
-        enabled = req["active"]
-        isp_call("webdomain.resume" if enabled else "webdomain.suspend", change=True, elid=name)
-        return dict(message=f"ispmanager подтвердил изменение публикации {name}.")
-
-    # Check the current binding via the panel before any SSL mutation.
-    form = isp_call("site.edit", elid=name)
-    require(form.findtext("site_name", "").lower() == name and form.findtext("site_owner", owner) == owner,
-            "ispmanager не подтвердил домен и владельца.")
-    current = form.findtext("site_ssl_cert")
-    require(current is not None, "Панель не сообщила текущую настройку SSL.")
-    current = "" if current in ("", "off", "ssl_not_used") else current
-    require(current == req.get("previous", "") and (not site["certificate"] or site["certificate"] == current),
-            "Привязка сертификата изменилась или не определена. Обновите список.")
-    if action == "detach":
-        require(current and form.findtext("site_hsts") != "on",
-                "Проверьте текущую привязку SSL и политику HSTS в ispmanager.")
-        isp_call("site.edit", change=True, elid=name, site_name=name,
-                 site_ssl_cert="ssl_not_used", site_redirect_http="off", sok="ok")
-        return dict(message="ispmanager подтвердил отключение HTTPS. Сертификат сохранён.")
-
-    inventory = certificate_inventory()
-    require(inventory.get("isp") and not inventory["readOnly"], "Не удалось проверить сертификаты ispmanager.")
-    eligible = [c for c in inventory["certificates"] if c.get("owner") == owner and c.get("selectable")
-                and any(covers_domain(d, name) for d in c["domains"])]
-    if action == "issue":
-        mail = req.get("email", "")
-        require(req.get("terms") is True and len(mail) <= 254
-                and re.fullmatch(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", mail),
-                "Укажите почту и подтвердите согласие с условиями Let’s Encrypt.")
-        require(not any(r.get("owner") == owner and r.get("name") == name + "_le"
-                        for r in isp_items("sslcert")), "В ispmanager уже есть сертификат с этим именем.")
-        require(not current and not site["tls"] and not inventory["skipped"]
-                and not any(c.get("owner") == owner and c["expires"] > time.time()
-                            and any(covers_domain(d, name) for d in c["domains"])
-                            for c in inventory["certificates"]),
-                "Сначала проверьте существующие сертификаты и доступность всех файлов.")
-        isp_call("letsencrypt.generate", change=True, domain_name=name, domain=name,
-                 username=owner, email=mail, name=name + "_csr", crtname=name + "_le", keylen="3072",
-                 enable_cert="on", wildcard="off", dns_check="off", skip_check_a_record="off", sok="ok")
-        return dict(message="ispmanager принял заявку Let’s Encrypt. Проверьте результат выпуска после обновления.")
-    if action == "attach":
-        match = next((c for c in eligible if c["id"] == req.get("certificateID")
-                      and c["name"] == req.get("certificate") and c["starts"] <= time.time() < c["expires"]), None)
-        require(match, "Домен, владелец, отпечаток или срок сертификата не совпадает.")
-        isp_call("site.edit", change=True, elid=name, site_name=name, site_ssl_cert=match["name"], sok="ok")
-        return dict(message="ispmanager подтвердил привязку сертификата.")
-    require(action == "renew" and current and any(c["name"] == current and c.get("renewable")
-            and c["id"] == req.get("certificateID") for c in eligible),
-            "Не удалось подтвердить выбранный сертификат Let’s Encrypt.")
-    isp_call("letsencrypt.check.update", change=True, force_update="yes", cert_name=current, user_name=owner)
-    return dict(message="ispmanager принял запрос продления. Проверьте результат в списке сертификатов.")
-
-
 def site_inventory():
     skipped = []
     sites = virtual_hosts(details=True, skipped=skipped)
-    response = dict(sites=sites, modes=[], skipped=len(skipped), warning="", readOnly=True, isp=MGRCTL.exists())
+    # File access and backups remain available on a standalone Apache server.
+    read_only = sites_read_only()
+    warning = ""
     try:
-        if response["isp"]:
-            response["owners"] = isp_sites(sites)
-        else:
-            check_web_stack()
-            response["modes"] = php_modes()
-        response["readOnly"] = False
+        check_web_stack()
     except Problem as error:
-        response["warning"] = str(error)
-        if not sites_read_only():
-            # External sites remain browsable when this server has no supported Nginx.
-            response["readOnly"] = False
-            response["modes"] = php_modes()
-    return response
+        warning = str(error)
+    return dict(sites=sites, modes=[] if read_only else php_modes(), skipped=len(skipped),
+                warning=warning, readOnly=read_only)
 
 
 def managed_site(domain):
@@ -750,7 +589,7 @@ def certificate_info(path):
 
 def certificate_inventory():
     require(shutil.which("openssl"), "Для чтения сертификатов нужен OpenSSL.")
-    references = set()
+    references = {}
     skipped = []
     sites = virtual_hosts(skipped=skipped, certificate_files=references)
     # Inspect both forms. They can differ during a renewal, and one may be missing.
@@ -764,57 +603,39 @@ def certificate_inventory():
     for value in sorted(references):
         paths.setdefault(value, Path(value).stem)
 
-    isp = MGRCTL.exists()
-    response = dict(readOnly=True, isp=isp, sites=sites, certbot=bool(shutil.which("certbot")))
-    panel_certs = {}
+    response = dict(readOnly=True, sites=sites, certbot=bool(shutil.which("certbot")))
     try:
-        if isp:
-            isp_sites(sites)
-            panel_certs = {(r.get("owner"), r.get("name")): r for r in isp_items("sslcert")}
-            for site in sites:
-                if not site.get("owner") or site["certificate"] or (not site["tls"] and site["engine"] != "ispmanager"):
-                    continue
-                # webdomain can omit the certificate when it is set through an include.
-                form = isp_call("site.edit", elid=site["name"])
-                if (form.findtext("site_name", "").lower() == site["name"]
-                        and form.findtext("site_owner", site["owner"]) == site["owner"]):
-                    label = form.findtext("site_ssl_cert", "")
-                    if (site["owner"], label) in panel_certs:
-                        site.update(certificate=label, tls=True)
-        else:
-            check_web_stack()
+        check_web_stack()
         response["readOnly"] = False
     except Problem as error:
         response["warning"] = str(error)
-    seen = set()
+
     certificates = {}
+    by_path = {}
+    linked = defaultdict(set)
     for value, label in paths.items():
         path = public_certificate_path(value)
         if path is None:
             skipped.append(value)
             continue
-        if path in seen:
-            continue
-        seen.add(path)
         try:
-            cert = certificate_info(path)
+            if path not in by_path:
+                by_path[path] = certificate_info(path)
         except (OSError, Problem, ValueError, OverflowError):
             skipped.append(value)
             continue
-        cert["name"] = label
-        if isp and Path(value).parent.parent == WEB / "httpd-cert":
-            owner = Path(value).parent.name
-            row = panel_certs.get((owner, label))
-            cert["owner"] = owner
-            cert["selectable"] = bool(row and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,252}", label))
-            cert["renewable"] = bool(row and (row.get("letsencrypt") == "on"
-                                      or "letsencrypt" in re.sub("[^a-z]", "", row.get("type", "").lower())))
-        elif not isp and Path(value).parent.parent == CERTS:
+        cert = dict(by_path[path], name=label)
+        # Link sites by the certificate actually referenced on disk. Two files
+        # with the same name or DNS names can contain different certificates.
+        linked[cert["id"]].update(references.get(value, ()))
+        if not response["readOnly"] and Path(value).parent.parent == CERTS:
             cert["selectable"] = (Path(value).name == "fullchain.pem" and not Path(value).parent.is_symlink()
                                   and bool(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", label)))
             cert["renewable"] = response["certbot"]
         if cert.get("selectable") or cert["id"] not in certificates:
             certificates[cert["id"]] = cert
+    for fingerprint, cert in certificates.items():
+        cert["linkedSites"] = sorted(linked[fingerprint])
     items = sorted(certificates.values(), key=lambda cert: (cert["expires"], cert["name"], cert["id"]))
     response.update(certificates=items, skipped=len(skipped))
     return response
@@ -1106,11 +927,8 @@ def handle(req):
     name = req.get("name", "")
     if action == "sites":
         return site_inventory()
-    if action in ("createSite", "editSite", "attach", "issue", "renew", "detach"):
-        if req.get("isp"):
-            require(MGRCTL.is_file(), "Панель ispmanager недоступна.")
-            return isp_change(req)
-        require(not MGRCTL.exists(), "Изменения на этом сервере доступны только через API ispmanager.")
+    # A request from the old integration must never become a direct write.
+    require(not req.get("isp") and not req.get("owner"), "Устаревший запрос. Обновите список.")
     if action in ("createSite", "editSite"):
         return configure_site(req)
     if action == "certificates":
@@ -1163,7 +981,7 @@ if __name__ == "__main__":
     try:
         result = main()
     except Problem as error:
-        result = dict(error=str(error), unconfirmed=isinstance(error, UnconfirmedChange))
+        result = dict(error=str(error))
     except Exception as error:
         result = dict(error=f"Операция прервана ({type(error).__name__}). Проверьте состояние сервера.")
     print(json.dumps(result, ensure_ascii=True))

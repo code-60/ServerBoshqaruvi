@@ -38,7 +38,7 @@ enum SSHFailure: LocalizedError {
         case .commandFailed:
             "Сервер не смог выполнить команду."
         case .panelUnavailable:
-            "Не удалось получить ответ панели. Проверьте Python 3.11 или новее на сервере и обновите список перед повтором."
+            "Не удалось получить ответ от сервера. Проверьте Python 3.11 или новее на сервере и обновите список перед повтором."
         case .invalidOverview:
             "Сервер вернул неполные или неподдерживаемые данные обзора."
         }
@@ -124,7 +124,7 @@ struct SSHConnection: Sendable {
         guard let response = try? JSONDecoder().decode(HostingResponse.self, from: Data(output.utf8)) else {
             throw SSHFailure.panelUnavailable
         }
-        if let error = response.error { throw HostingError(message: error, unconfirmed: response.unconfirmed == true) }
+        if let error = response.error { throw HostingError(message: error) }
         return response
     }
 

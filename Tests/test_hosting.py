@@ -18,7 +18,7 @@ class HostingTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
         self.enterContext(patch.multiple(
-            panel, ETC=root, OPT=root / "opt", MGRCTL=root / "mgrctl", ENABLED=root / "nginx" / "sites-enabled",
+            panel, ETC=root, OPT=root / "opt", PANEL_DIR=root / "panel", ENABLED=root / "nginx" / "sites-enabled",
             WEB=root / "www", CERTS=root / "letsencrypt" / "live",
             BACKUPS=root / "backups",
         ))
@@ -112,6 +112,44 @@ class HostingTests(unittest.TestCase):
             panel.handle(dict(action="renew", name=self.domain))
             self.assertEqual(self.run_command.call_args_list[0].args[0],
                              ["certbot", "renew", "--non-interactive", "--cert-name", self.domain])
+
+    def test_legacy_panel_actions_never_fall_back_to_direct_changes(self):
+        with patch.object(panel, "configure_site") as configure, patch.object(panel, "update_tls") as tls:
+            for action in ("createSite", "editSite", "attach", "detach", "issue", "renew"):
+                with self.subTest(action=action), self.assertRaisesRegex(panel.Problem, "Устаревший"):
+                    panel.handle(dict(action=action, name=self.domain, isp=True, owner="team"))
+            configure.assert_not_called()
+            tls.assert_not_called()
+            self.run_command.assert_not_called()
+
+    def test_standalone_edits_keep_certificate_and_php(self):
+        self.config.write_bytes(panel.nginx_config(self.domain, "8.3", True, "shared"))
+        with patch.object(panel, "php_modes", return_value=["8.3"]), patch.object(panel, "control"), \
+                patch.object(panel, "nginx_dump", return_value=f"# configuration file {self.config}:"):
+            for active in (False, True):
+                panel.handle(dict(action="editSite", name=self.domain, mode="8.3", active=active))
+                site = panel.managed_site(self.domain)
+                self.assertEqual((site["active"], site["mode"], site["certificate"]), (active, "8.3", "shared"))
+
+    def test_attachment_and_renewal_recheck_certificate(self):
+        folder = panel.CERTS / self.domain
+        folder.mkdir()
+        (folder / "fullchain.pem").write_text("fixture")
+        with patch.object(panel, "certificate_info", return_value=dict(id="a" * 64)):
+            for action in ("attach", "renew"):
+                previous = "" if action == "attach" else self.domain
+                self.config.write_bytes(panel.nginx_config(self.domain, "", True, previous))
+                with self.assertRaisesRegex(panel.Problem, "Сертификат изменился"):
+                    panel.handle(dict(action=action, name=self.domain, certificate=self.domain,
+                                      previous=previous, certificateID="b" * 64))
+        self.run_command.assert_not_called()
+
+    def test_stale_binding_does_not_detach(self):
+        self.config.write_bytes(panel.nginx_config(self.domain, "", True, "new"))
+        with self.assertRaisesRegex(panel.Problem, "Привязка SSL изменилась"):
+            panel.handle(dict(action="detach", name=self.domain, previous="old"))
+        self.assertEqual(panel.managed_site(self.domain)["certificate"], "new")
+        self.run_command.assert_not_called()
 
     def test_database_scope(self):
         for name in ("mysql", "Sys", "information_schema", "../app", "a b"):
@@ -221,7 +259,7 @@ class SiteInventoryTests(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         etc = self.root / "etc"
         self.enterContext(patch.multiple(
-            panel, ETC=etc, OPT=self.root / "opt", MGRCTL=self.root / "mgrctl",
+            panel, ETC=etc, OPT=self.root / "opt", PANEL_DIR=self.root / "panel",
             ENABLED=etc / "nginx/sites-enabled", WEB=self.root / "www",
             CERTS=self.root / "live", BACKUPS=self.root / "backups",
         ))
@@ -235,7 +273,7 @@ class SiteInventoryTests(unittest.TestCase):
         return path
 
     def test_ispmanager_inventory_and_read_only(self):
-        self.write("mgrctl", "")
+        self.write("panel/sbin/mgrctl", "").chmod(0o755)
         cert = self.write("www/httpd-cert/user/shop.crtca", "public test certificate")
         self.write("etc/nginx/vhosts/user/shop.test.conf", """
             server { listen 80; server_name shop.test www.shop.test; return 301 https://$host$request_uri; }
@@ -265,7 +303,7 @@ class SiteInventoryTests(unittest.TestCase):
             control.assert_not_called()
             write.assert_not_called()
         self.assertTrue(response["readOnly"])
-        self.assertIn("ispmanager", response["warning"])
+        self.assertIn("только для чтения", response["warning"])
         self.assertEqual(response["skipped"], 0)
         self.assertNotIn("/private/", json.dumps(response))
         self.assertNotIn(str(cert), json.dumps(response))
@@ -285,6 +323,58 @@ class SiteInventoryTests(unittest.TestCase):
                 panel.handle(dict(action=action, name="shop.test", kind="site"))
         self.assertFalse(panel.BACKUPS.exists())
         self.run_command.assert_called_once()
+
+    def test_external_installation_without_vhosts_never_executes_panel(self):
+        self.write("panel/sbin/mgrctl", "fixture").chmod(0o755)
+        panel.ENABLED.mkdir(parents=True)
+        with patch.object(panel.shutil, "which", return_value="/usr/bin/tool"):
+            for action in ("sites", "certificates"):
+                result = panel.handle(dict(action=action))
+                self.assertTrue(result["readOnly"])
+                self.assertNotIn("isp", result)
+                self.assertNotIn("owners", result)
+            for action in ("createSite", "issue", "attach", "detach", "renew"):
+                with self.assertRaisesRegex(panel.Problem, "только для чтения"):
+                    panel.handle(dict(action=action, name="new.test"))
+        self.run_command.assert_not_called()
+        self.assertFalse(panel.WEB.exists())
+
+    def test_certificate_links_follow_files_not_names(self):
+        first = self.write("www/httpd-cert/one/shop.crt", "first")
+        second = self.write("www/httpd-cert/two/shop.crt", "second")
+        copy = self.write("www/httpd-cert/one/copy.crt", "first")
+        for domain, path in [("first.test", first), ("second.test", second), ("copy.test", copy)]:
+            self.write("etc/nginx/vhosts/team/" + domain + ".conf",
+                       f"server {{ server_name {domain}; listen 443 ssl; ssl_certificate {path}; }}")
+
+        def details(path):
+            return dict(id=path.read_text(), domains=["shared.test"], starts=1, expires=100)
+
+        with patch.object(panel, "certificate_info", side_effect=details):
+            result = panel.handle(dict(action="certificates"))
+        self.assertTrue(result["readOnly"])
+        self.assertEqual({c["id"]: c["linkedSites"] for c in result["certificates"]},
+                         {"first": ["copy.test", "first.test"], "second": ["second.test"]})
+        self.assertNotIn(str(self.root), json.dumps(result))
+        self.run_command.assert_not_called()
+
+    def test_unmanaged_host_needs_no_panel_for_certificate_choices(self):
+        panel.ENABLED.mkdir(parents=True)
+        self.write("live/own.test/fullchain.pem", "certificate")
+        self.write("live/own.test/cert.pem", "certificate")
+        self.write("etc/nginx/sites-enabled/sb-own.test.conf",
+                   panel.nginx_config("own.test", "", True, "own.test").decode())
+        with patch.object(panel.shutil, "which", side_effect=lambda tool: tool in ("nginx", "openssl")), \
+                patch.object(panel, "certificate_info", return_value=dict(
+                    id="1" * 64, domains=["own.test"], starts=1, expires=100)):
+            sites = panel.handle(dict(action="sites"))
+            result = panel.handle(dict(action="certificates"))
+        self.assertFalse(sites["readOnly"] or result["readOnly"])
+        self.assertTrue(sites["sites"][0]["managed"])
+        cert, = result["certificates"]
+        self.assertEqual(cert["linkedSites"], ["own.test"])
+        self.assertTrue(cert["selectable"])
+        self.assertFalse(cert["renewable"])
 
     def test_match_version_by_endpoint_and_not_installed_versions(self):
         self.write("etc/php/8.5/fpm/pool.d/pool.d/site.d/a.conf", "[a]\nlisten = /var/www/php-fpm/$pool.sock")
@@ -376,7 +466,7 @@ class SiteInventoryTests(unittest.TestCase):
                          [("a.test", "8.2"), ("b.test", "8.4")])
 
     def test_certificate_inventory_is_read_only_and_deduplicates_by_leaf(self):
-        self.write("mgrctl", "")
+        self.write("panel/sbin/mgrctl", "").chmod(0o755)
         for ext in ("crt", "crtca", "ca", "key", "csr"):
             self.write("www/httpd-cert/mail/shop." + ext, "fixture")
         self.write("www/httpd-cert/user/old.crt", "expired")

@@ -40,8 +40,7 @@ struct HostingView: View {
                 }
                 .labelStyle(.iconOnly).help("Обновить").buttonStyle(DashboardActionStyle(colors: colors))
                 if (page == .sites && data?.readOnly == false) || page == .databases {
-                    let newItem = HostingRequest(action: page == .sites ? .createSite : .createDatabase,
-                                                 isp: data?.isp == true, owner: data?.owners?.first ?? "")
+                    let newItem = HostingRequest(action: page == .sites ? .createSite : .createDatabase)
                     Button(newItem.title, systemImage: "plus") { form = newItem }
                         .buttonStyle(DashboardActionStyle(colors: colors, prominent: true))
                         .disabled(data == nil || data?.warning?.isEmpty == false)
@@ -161,9 +160,6 @@ struct HostingView: View {
         let all = response.sites ?? []
         let items = all.filter { matches($0.name) || matches($0.path) || $0.aliases.contains(where: matches) }
         filterBar(query.isEmpty ? "Всего сайтов" : "Найдено", count: items.count)
-        if response.isp == true && response.readOnly == false {
-            notice("Управление через ispmanager", icon: "server.rack", color: colors.marker)
-        }
         if let skipped = response.skipped, skipped > 0 {
             notice("Пропущено конфигураций — \(skipped). Список может быть неполным.",
                    icon: "exclamationmark.triangle", color: colors.chartGold)
@@ -182,23 +178,7 @@ struct HostingView: View {
                     VStack(alignment: .leading, spacing: 7) { siteDetails(site) }
                 }
                 .font(.callout).foregroundStyle(colors.secondary)
-                if response.isp == true {
-                    if response.readOnly == false, let owner = site.owner {
-                        ActionRow {
-                            Button("SSL", systemImage: "lock") { navigate(.certificates, site.name) }
-                            if site.stateKnown != true || !site.active {
-                                Button("Включить…") {
-                                    form = .init(action: .editSite, name: site.name, active: true, isp: true, owner: owner)
-                                }
-                            }
-                            if site.stateKnown != true || site.active {
-                                Button("Приостановить…") {
-                                    form = .init(action: .editSite, name: site.name, active: false, isp: true, owner: owner)
-                                }
-                            }
-                        }
-                    }
-                } else if response.readOnly == false {
+                if response.readOnly == false {
                     ActionRow {
                         if !site.path.isEmpty { fileButton(site.path) }
                         if site.managed {
@@ -219,8 +199,7 @@ struct HostingView: View {
     }
 
     @ViewBuilder private func siteDetails(_ site: HostingResponse.Site) -> some View {
-        if let owner = site.owner { Label(owner, systemImage: "person") }
-        if site.managed || site.stateKnown == true {
+        if site.managed {
             state(site.active ? "Включён" : "Приостановлен", on: site.active)
         }
         Text(site.engine)
@@ -278,8 +257,8 @@ struct HostingView: View {
         }
         if connections && !sites.isEmpty {
             let filtered = sites.filter { matches($0.name) || matches($0.certificate) }
-            filterBar(response.isp == true ? "Сайты ispmanager" : "Сайты приложения", count: filtered.count)
-            if response.isp != true && response.certbot != true {
+            filterBar("Сайты приложения", count: filtered.count)
+            if response.certbot != true {
                 notice("Для выпуска и продления нужен Certbot.", icon: "info.circle", color: colors.secondary)
             }
             if filtered.isEmpty { empty("Нет совпадений", symbol: "globe") }
@@ -298,9 +277,6 @@ struct HostingView: View {
                 let now = Date.now.timeIntervalSince1970
                 let expired = cert.expires <= now
                 let upcoming = cert.starts > now
-                let usedBy = (response.sites ?? []).filter {
-                    $0.certificate == cert.name && ($0.owner ?? "") == (cert.owner ?? "")
-                }
                 card(cert.name, symbol: expired ? "exclamationmark.shield" : "seal",
                      subtitle: cert.domains.isEmpty ? "Домены не указаны" : cert.domains.joined(separator: ", "),
                      tint: expired ? colors.error : (upcoming ? colors.chartGold : colors.marker)) {
@@ -309,8 +285,8 @@ struct HostingView: View {
                         VStack(alignment: .leading, spacing: 6) { certificateDates(cert) }
                     }
                     .font(.callout).foregroundStyle(colors.secondary)
-                    if !usedBy.isEmpty {
-                        Label("В сайтах · " + usedBy.map(\.name).joined(separator: ", "), systemImage: "link")
+                    if !cert.linkedSites.isEmpty {
+                        Label("В сайтах · " + cert.linkedSites.joined(separator: ", "), systemImage: "link")
                             .font(.callout).foregroundStyle(colors.secondary).textSelection(.enabled)
                     }
                 }
@@ -319,11 +295,9 @@ struct HostingView: View {
     }
 
     @ViewBuilder private func sslControls(_ site: HostingResponse.Site, response: HostingResponse) -> some View {
-        let owner = site.owner ?? ""
-        let isp = response.isp == true
-        let certs = response.choices(for: site.name, owner: owner)
+        let certs = response.choices(for: site.name)
         let active = response.certificates?.first {
-            $0.name == site.certificate && ($0.owner ?? "") == owner && $0.selectable == true
+            $0.name == site.certificate && $0.selectable == true
         }
         let available = certs.filter { $0.name != site.certificate }
         let linked = !site.certificate.isEmpty
@@ -331,29 +305,29 @@ struct HostingView: View {
         card(site.name, symbol: linked ? "lock" : "lock.open", subtitle: label) {
             if let active { certificateDates(active) }
             if !linked && site.tls {
-                notice("Проверьте привязку в панели сервера.", icon: "info.circle", color: colors.secondary)
+                notice("Проверьте привязку в конфигурации Nginx.", icon: "info.circle", color: colors.secondary)
             } else {
                 ActionRow {
                     if let first = available.first {
                         Button(linked ? "Заменить…" : "Подключить…", systemImage: "link") {
                             form = .init(action: .attach, name: site.name, certificate: first.name,
-                                         isp: isp, owner: owner, previous: site.certificate, certificateID: first.id)
+                                         previous: site.certificate, certificateID: first.id)
                         }
                     }
-                    if !linked && available.isEmpty && (isp || response.certbot == true) && (response.skipped ?? 0) == 0 {
+                    if !linked && available.isEmpty && response.certbot == true && (response.skipped ?? 0) == 0 {
                         Button("Выпустить Let’s Encrypt…", systemImage: "plus") {
-                            form = .init(action: .issue, name: site.name, isp: isp, owner: owner)
+                            form = .init(action: .issue, name: site.name)
                         }
                     }
-                    if let active, active.renewable == true && (isp || site.certificate == site.name) {
+                    if let active, active.renewable == true && site.certificate == site.name {
                         Button("Продление…", systemImage: "arrow.clockwise") {
-                            form = .init(action: .renew, name: site.name, isp: isp, owner: owner,
+                            form = .init(action: .renew, name: site.name,
                                          previous: site.certificate, certificateID: active.id)
                         }
                     }
                     if linked {
                         Button("Отключить HTTPS…") {
-                            form = .init(action: .detach, name: site.name, isp: isp, owner: owner, previous: site.certificate)
+                            form = .init(action: .detach, name: site.name, previous: site.certificate)
                         }
                     }
                 }
