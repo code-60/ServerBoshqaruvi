@@ -10,6 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends tini \
  openssh-server python3 openssl nginx mysql-server php8.3-fpm curl procps \
  && rm -f /etc/ssh/ssh_host_*_key*
 END
+
+Optional PostgreSQL checks: set SB_SMOKE_POSTGRES=1 and prepare the image with cron from
+operations-smoke.sh, then run:
+docker --context desktop-linux build -t sb-smoke-postgres:qa13 - <<'END'
+FROM sb-backup:qa13
+RUN DEBIAN_FRONTEND=noninteractive tini -s -- apt-get install -y --no-install-recommends postgresql
+END
 """
 import os
 from pathlib import Path
@@ -24,7 +31,8 @@ import threading
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "ServerBoshqaruvi"
 DOCKER = ["docker", "--context", "desktop-linux"]
-IMAGE = "sb-smoke-ubuntu:release11"
+POSTGRES = os.environ.get("SB_SMOKE_POSTGRES") == "1"
+IMAGE = "sb-smoke-postgres:qa13" if POSTGRES else "sb-smoke-ubuntu:release11"
 
 
 def build(work, release, checkouts):
@@ -39,6 +47,10 @@ def build(work, release, checkouts):
     if bundled.read_bytes() != (APP / "Hosting.py").read_bytes():
         raise RuntimeError("Rebuild first: Hosting.py changed")
     shutil.copyfile(bundled, work / "Hosting.py")
+    for source in (APP / "Operations").glob("*.py"):
+        if source.read_bytes() != (bundled.parent / "Operations" / source.name).read_bytes():
+            raise RuntimeError("Rebuild first: " + source.name)
+    shutil.copytree(bundled.parent / "Operations", work / "Operations")
 
 
 SETUP = r"""
@@ -77,6 +89,19 @@ test "$(curl -fsS --noproxy '*' --max-time 5 --cacert "/etc/letsencrypt/live/$na
 test "$(mysql --protocol=socket -NB smoke_copy -e 'SELECT SUM(amount) FROM orders')" = 49
 cmp "$root/index.html" /var/backups/serverboshqaruvi/restore-*/index.html
 echo "PASS HTTPS hostname, PHP, restored database rows and site contents"
+"""
+
+
+if POSTGRES:
+    SETUP += r"""
+service postgresql start
+service cron start
+runuser -u postgres -- createdb smoke_pg
+runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d smoke_pg -c 'CREATE TABLE orders AS SELECT 42 AS amount'
+"""
+    VERIFY += r"""
+test "$(runuser -u postgres -- psql -X -qAt -d smoke_copy -c 'SELECT SUM(amount) FROM orders')" = 42
+echo "PASS PostgreSQL restored rows"
 """
 
 

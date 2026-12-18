@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import signal
@@ -148,25 +149,45 @@ def site_aliases(domain, www):
     return ["www." + domain]
 
 
-def nginx_config(domain, mode, active, certificate, www=False, spa=False):
+def certificate_dir(name):
+    if re.fullmatch(r"sb-manual-[0-9a-f]{64}", name):
+        return ETC / "serverboshqaruvi/issued" / name
+    return CERTS / name
+
+
+def nginx_config(domain, mode, active, certificate, www=False, spa=False, cms=""):
     root = document_root(domain)
     aliases = site_aliases(domain, www)
     require(type(spa) is bool and not (spa and mode), "Режим SPA доступен только для статического сайта.")
     # Preserve the exact bytes used to recognise existing four-field configurations.
     fields = [domain, mode, active, certificate]
-    if www or spa:
+    if www or spa or cms:
         fields.extend([www, spa])
+    if cms:
+        require(cms in ("WordPress", "Drupal", "Joomla") and mode in ("8.3", "8.4"),
+                "Установленная CMS требует PHP-FPM 8.3 или 8.4.")
+        fields.append(cms)
     options = json.dumps(fields, separators=(",", ":"))
     common = f"""    server_name {" ".join([domain, *aliases])};
     root {root};
     location ~ ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$ {{ try_files $uri =404; }}
 """
+    if cms:
+        pattern = (r"(www\.)?" if www else "") + domain.replace(".", "\\.")
+        common += f"    if ($host !~ ^{pattern}$) {{ return 404; }}\n"
     if not active:
         locations = "    location / { return 503; }\n"
     else:
         index = "index.php index.html" if mode else "index.html"
         locations = f"    index {index};\n    location ~ /\\. {{ deny all; }}\n"
-        if not spa:
+        if cms:
+            locations += r"""    location ~* ^/(vendor/|installation/|core/install\.php|wp-admin/(install|setup-config)\.php|wp-config\.php|configuration\.php|sites/[^/]+/settings\.php) { return 404; }
+    location ~* ^/(wp-content/uploads|sites/[^/]+/files|images|media|tmp|cache)/.*\.php { return 404; }
+    location ~* \.(sql|log|bak|ini|yaml|yml|twig|module|inc|install|profile|engine|theme|make|sh|lock|info|po|md|dist)$ { return 404; }
+    location = /composer.json { return 404; }
+    location / { try_files $uri $uri/ /index.php?$query_string; }
+"""
+        elif not spa:
             locations += "    location / { try_files $uri $uri/ =404; }\n"
         if mode:
             locations += f"""    location ~ \\.php$ {{
@@ -185,7 +206,7 @@ def nginx_config(domain, mode, active, certificate, www=False, spa=False):
 """
     content = f"# ServerBoshqaruvi {options}\nserver {{\n    listen 80;\n" + common
     if certificate:
-        if www:
+        if www and not cms:
             # Redirect only the two configured names even if this is the default server.
             pattern = domain.replace(".", "\\.")
             content += f"    if ($host !~ ^(www\\.)?{pattern}$) {{ return 404; }}\n"
@@ -194,8 +215,8 @@ def nginx_config(domain, mode, active, certificate, www=False, spa=False):
 }}
 server {{
     listen 443 ssl;
-    ssl_certificate {CERTS}/{certificate}/fullchain.pem;
-    ssl_certificate_key {CERTS}/{certificate}/privkey.pem;
+    ssl_certificate {certificate_dir(certificate)}/fullchain.pem;
+    ssl_certificate_key {certificate_dir(certificate)}/privkey.pem;
 """ + common
     return (content + locations + "}\n").encode()
 
@@ -208,18 +229,19 @@ def managed_config(path):
         return None
     try:
         fields = json.loads(content.split(b"\n", 1)[0].split(b" ", 2)[2])
-        if not isinstance(fields, list) or len(fields) not in (4, 6):
+        if not isinstance(fields, list) or len(fields) not in (4, 6, 7):
             return None
         domain, mode, active, cert = fields[:4]
-        www, spa = fields[4:] or (False, False)
+        www, spa = fields[4:6] or (False, False)
+        cms = fields[6] if len(fields) == 7 else ""
         if not (DOMAIN.fullmatch(domain) and config_path(domain) == path
                 and re.fullmatch(r"(\d+\.\d+)?", mode) and type(active) is bool
                 and re.fullmatch(r"[a-zA-Z0-9._-]*", cert) and cert not in (".", "..")):
             return None
-        if content != nginx_config(domain, mode, active, cert, www, spa):
+        if content != nginx_config(domain, mode, active, cert, www, spa, cms):
             return None
         return dict(name=domain, path=str(document_root(domain)), engine="Nginx",
-                    aliases=site_aliases(domain, www), spa=spa,
+                    aliases=site_aliases(domain, www), spa=spa, cms=cms,
                     mode=mode, active=active, certificate=cert, managed=True)
     except (Problem, ValueError, TypeError, IndexError):
         return None
@@ -445,7 +467,7 @@ def virtual_hosts(*, details=False, skipped=None, certificate_files=None):
                 owned = managed_config(path) if folder == ENABLED else None
                 if owned:
                     cert = owned["certificate"]
-                    owned.update(tls=bool(cert), certs={str(CERTS / cert / "fullchain.pem")} if cert else set())
+                    owned.update(tls=bool(cert), certs={str(certificate_dir(cert) / "fullchain.pem")} if cert else set())
                     managed.append(owned)
                     continue
                 raw = read_config(path)
@@ -559,7 +581,8 @@ def apply_site(site, create=False):
     else:
         require(managed_config(path), "Файл изменился вне приложения.")
         previous = path.read_bytes()
-    body = nginx_config(name, site["mode"], site["active"], site["certificate"], bool(site["aliases"]), site["spa"])
+    body = nginx_config(name, site["mode"], site["active"], site["certificate"], bool(site["aliases"]),
+                        site["spa"], site.get("cms", ""))
     root = document_root(name)
     directory = root.parent
     index = root / "index.html"
@@ -614,6 +637,12 @@ def configure_site(request):
         require(type(site["active"]) is bool, "Неизвестный режим сайта.")
     mode = request.get("mode", site["mode"])
     require(mode == "" or mode in php_modes(), "Выбранный сокет PHP-FPM недоступен.")
+    if site.get("cms") and mode != site["mode"]:
+        require(mode in ("8.3", "8.4"), "Установленная CMS требует PHP-FPM 8.3 или 8.4.")
+        modules = ETC / "php" / mode / "fpm/conf.d"
+        required = ("mysqli", "pdo_mysql", "dom", "gd", "intl", "mbstring", "curl", "xml", "zip")
+        require(all(any(p.is_file() for p in modules.glob(f"*-{ext}.ini")) for ext in required),
+                "Установите расширения CMS для новой версии PHP.")
     aliases = site_aliases(name, request.get("www", bool(site["aliases"])))
     spa = request.get("spa", site["spa"])
     require(type(spa) is bool and not (spa and mode), "Режим SPA доступен только для статического сайта.")
@@ -650,12 +679,12 @@ def certificate_info(path):
                 starts=ssl.cert_time_to_seconds(start[1]), expires=ssl.cert_time_to_seconds(end[1]))
 
 
-def renewal_schedule():
+def renewal_scheduler():
     # An active scheduler is evidence of a check, not proof of issuance or deployment.
     for timer in ("certbot.timer", "snap.certbot.renew.timer"):
         try:
             if service_status(timer) == "active":
-                return f"Проверка продления · активен {timer}."
+                return True, f"Проверка продления · активен {timer}."
         except Problem:
             continue
     for file in [ETC / "cron.d/certbot", ETC / "crontab"]:
@@ -669,10 +698,14 @@ def renewal_schedule():
                 if SYSTEMD and "/run/systemd/system" in job and "! -d" in job:
                     continue
                 if service_status("cron") == "active":
-                    return "В cron есть команда продления Certbot. Проверьте её условия и журнал."
+                    return True, "В cron есть команда продления Certbot. Проверьте её условия и журнал."
         except (OSError, UnicodeError, Problem):
             continue
-    return "Задание продления Certbot не подтверждено. Проверьте таймер или cron."
+    return False, "Задание продления Certbot не подтверждено. Проверьте таймер или cron."
+
+
+def renewal_schedule():
+    return renewal_scheduler()[1]
 
 
 def renewal_problem(site, cert, leaf):
@@ -739,6 +772,9 @@ def certificate_inventory():
     for filename in ("fullchain.pem", "cert.pem"):
         for path in sorted(CERTS.glob("*/" + filename)):
             paths[str(path)] = path.parent.name
+    for path in sorted((ETC / "serverboshqaruvi/issued").glob("sb-manual-*/fullchain.pem")):
+        if path.parent == certificate_dir(path.parent.name):
+            paths[str(path)] = path.parent.name
     for value in sorted(references):
         paths.setdefault(value, Path(value).stem)
 
@@ -798,7 +834,7 @@ def certificate_inventory():
 
 def lineage_certificate(name):
     require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", name), "Проверьте имя сертификата.")
-    folder = CERTS / name
+    folder = certificate_dir(name)
     path = public_certificate_path(str(folder / "fullchain.pem"))
     require(path and not folder.is_symlink(), "Сертификат недоступен. Обновите список.")
     try:
@@ -813,7 +849,7 @@ def check_dates(details):
 
 
 def check_certificate_names(site, certificate):
-    path = str(CERTS / certificate / "fullchain.pem")
+    path = str(certificate_dir(certificate) / "fullchain.pem")
     for host in [site["name"], *site["aliases"]]:
         # OpenSSL versions differ on whether a mismatch returns a nonzero status.
         try:
@@ -868,7 +904,7 @@ def update_tls(request):
         require(details["id"] == selected, "Сертификат изменился. Обновите список.")
         if action == "attach":
             check_dates(details)
-        require((CERTS / cert / "privkey.pem").is_file(), "Закрытый ключ недоступен.")
+        require((certificate_dir(cert) / "privkey.pem").is_file(), "Закрытый ключ недоступен.")
         check_certificate_names(site, cert)
     if action == "issue":
         mail = request["email"]
@@ -882,8 +918,13 @@ def update_tls(request):
              "--server", ACME_DIRECTORY], timeout=240)
     elif action == "renew":
         check_acme_site(site, action, selected)
-        run(["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew",
-             "--cert-name", name], timeout=240)
+        # Our own deploy hook must not wait for the lock held by this process.
+        os.environ["SB_RENEWING"] = name
+        try:
+            run(["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew",
+                 "--cert-name", name], timeout=240)
+        finally:
+            os.environ.pop("SB_RENEWING", None)
 
     # Certbot can return zero without changing anything. It can also take long
     # enough for the site settings to change outside this SSH session.
@@ -893,7 +934,7 @@ def update_tls(request):
     if action == "attach":
         require(final["id"] == selected, "Сертификат изменился. Обновите список.")
     else:
-        require((CERTS / cert / "privkey.pem").is_file(), "Закрытый ключ недоступен.")
+        require((certificate_dir(cert) / "privkey.pem").is_file(), "Закрытый ключ недоступен.")
         check_certificate_names(site, cert)
     check_dates(final)
     if action == "renew":
@@ -921,8 +962,12 @@ def identifier(name):
     return chr(96) + name + chr(96)
 
 
+def db_client():
+    return "mariadb" if shutil.which("mariadb") else "mysql"
+
+
 def sql(statement):
-    proc = run(["mysql", "--protocol=socket", "--batch", "--skip-column-names", "--connect-timeout=6"],
+    proc = run([db_client(), "--protocol=socket", "--batch", "--skip-column-names", "--connect-timeout=6"],
                text=statement + ";\n", check=False)
     if proc.returncode:
         reasons = {"1045": "MySQL отклонил вход через локальный сокет.", "1698": "Нет доступа root к сокету MySQL.",
@@ -1009,6 +1054,89 @@ def create_database(name):
     return dict(message=f"База {name} создана.")
 
 
+POSTGRES_SOCKET = ["-h", "/var/run/postgresql", "-p", "5432", "-U", "postgres", "-w"]
+POSTGRES_ARCHIVE = ["--format=custom", "--no-owner", "--no-acl", "--no-tablespaces",
+                    "--no-publications", "--no-subscriptions", "--no-security-labels"]
+
+
+def postgres_name(name):
+    return (isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name)
+            and not name.startswith("pg_") and name not in SYSTEM_DATABASES
+            and name not in {"postgres", "template0", "template1", "root", "public", "mariadb", "mariadb_sys"})
+
+
+def postgres_run(args, *, statement=None, stdin=None, stdout=subprocess.DEVNULL, passfile=None):
+    env = dict(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C.UTF-8", PGCONNECT_TIMEOUT="6")
+    if passfile:
+        env.update(PGPASSFILE=f"/proc/self/fd/{passfile.fileno()}", PGREQUIREAUTH="scram-sha-256")
+    try:
+        result = subprocess.run(args, input=statement, text=True, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
+                                timeout=25 if statement else 850, env=env, cwd="/", user="postgres", group="postgres",
+                                start_new_session=True, extra_groups=[], pass_fds=(passfile.fileno(),) if passfile else ())
+    except (KeyError, OSError, subprocess.TimeoutExpired):
+        raise Problem("Проверьте локальную службу PostgreSQL и наличие утилит psql, pg_dump и pg_restore.") from None
+    require(result.returncode == 0, f"Ошибка {args[0]}. Проверьте доступ к PostgreSQL и совместимость версий.")
+    return result.stdout
+
+
+def postgres_query(statement, database="postgres"):
+    return postgres_run(["psql", *POSTGRES_SOCKET, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", database],
+                        statement="SET search_path = pg_catalog;\n" + statement + "\n", stdout=subprocess.PIPE).splitlines()
+
+
+def postgres_databases():
+    rows = postgres_query("""SHOW server_version_num;
+        SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate
+        AND datname ~ '^[a-z][a-z0-9_]{0,62}$' ORDER BY datname;""")
+    require(rows and rows[0].isdecimal() and int(rows[0]) >= 160000, "Нужен PostgreSQL 16 или новее.")
+    return [name for name in rows[1:] if postgres_name(name)]
+
+
+def verify_postgres(path):
+    # Decode every section without connecting or executing the generated SQL.
+    with path.open("rb") as archive:
+        postgres_run(["pg_restore", *POSTGRES_ARCHIVE, "--file=/dev/null"], stdin=archive)
+
+
+def restore_postgres(path, name):
+    require(postgres_name(name), "Имя новой базы PostgreSQL должно начинаться со строчной латинской буквы. "
+            "Допустимы строчные латинские буквы, цифры и _ до 63 символов.")
+    require(name not in postgres_databases(), "Такая база PostgreSQL уже существует.")
+    role = "sb_restore_" + uuid.uuid4().hex
+    password = os.urandom(32).hex()
+    expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=2)
+    # Never connect as a superuser and SET ROLE for an archive. The session itself must be unprivileged.
+    postgres_query(f"""CREATE DATABASE "{name}" TEMPLATE template0 ENCODING 'UTF8' ALLOW_CONNECTIONS false;""")
+    try:
+        postgres_query(f"""BEGIN;
+            REVOKE ALL ON DATABASE "{name}" FROM PUBLIC;
+            ALTER DATABASE "{name}" ALLOW_CONNECTIONS true;
+            CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+                NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 VALID UNTIL '{expires.isoformat()}';
+            GRANT CONNECT, CREATE ON DATABASE "{name}" TO {role};
+            COMMIT;""")
+        postgres_query(f"GRANT CREATE ON SCHEMA public TO {role};", name)
+        try:
+            # Keep the one-time password out of argv, the environment and persistent files.
+            with os.fdopen(os.memfd_create("pgpass"), "wb") as secret, path.open("rb") as archive:
+                os.fchmod(secret.fileno(), 0o600)
+                os.fchown(secret.fileno(), pwd.getpwnam("postgres").pw_uid, -1)
+                secret.write(f"127.0.0.1:5432:{name}:{role}:{password}\n".encode())
+                secret.flush()
+                postgres_query(f"BEGIN;\nSET LOCAL password_encryption='scram-sha-256';\n"
+                               f"\\password {role}\n{password}\n{password}\nALTER ROLE {role} LOGIN;\nCOMMIT;")
+                postgres_run(["pg_restore", *POSTGRES_ARCHIVE, "--single-transaction", "--exit-on-error", "-w",
+                              "-h", "127.0.0.1", "-p", "5432", "-U", role, "-d", name], stdin=archive, passfile=secret)
+        finally:
+            # Keep the objects under a private, non-login role. Never run further admin SQL in the restored DB.
+            postgres_query(f"ALTER ROLE {role} NOLOGIN PASSWORD NULL;\n"
+                           f'REVOKE ALL ON DATABASE "{name}" FROM {role};')
+    except (Problem, OSError, KeyError):
+        raise Problem(f"Проверьте новую базу {name} и роль {role}. Восстановление не подтверждено. "
+                      "Нужен локальный вход SCRAM на 127.0.0.1:5432 и архив без требований прав администратора.") from None
+    return dict(message=f"Дамп PostgreSQL восстановлен в новую базу {name}. Права доступа не перенесены.")
+
+
 def backup_store(*, create=False):
     require(BACKUPS.resolve() == BACKUPS, "Каталог копий заменён ссылкой.")
     if create:
@@ -1050,9 +1178,11 @@ def read_manifest(folder):
         content = json.loads(meta.read_text())
     except (ValueError, RecursionError):
         raise Problem("Метаданные копии повреждены.")
-    require(isinstance(content, dict) and content.get("kind") in ("site", "database")
-            and content.get("file") == ("site.tar.gz" if content["kind"] == "site" else "database.sql")
+    filenames = {"site": "site.tar.gz", "database": "database.sql", "postgres": "database.dump"}
+    require(isinstance(content, dict) and isinstance(content.get("kind"), str) and content["kind"] in filenames
+            and content.get("file") == filenames[content["kind"]]
             and isinstance(content.get("source"), str) and content["source"]
+            and (content["kind"] != "postgres" or postgres_name(content["source"]))
             and ("siteVersion" not in content or (content["kind"] == "site" and content["siteVersion"] == 2))
             and isinstance(content.get("digest"), str) and re.fullmatch(r"[0-9a-f]{64}", content["digest"]),
             "Ошибка формата копии.")
@@ -1193,6 +1323,8 @@ def create_backup(kind, name, requested):
         source = site_source(name, requested)
     elif kind == "database":
         existing_database(name)
+    elif kind == "postgres":
+        require(postgres_name(name) and name in postgres_databases(), "Выберите доступную базу PostgreSQL.")
     else:
         raise Problem("Неизвестный тип копии.")
     backup_store(create=True)
@@ -1203,12 +1335,20 @@ def create_backup(kind, name, requested):
         if kind == "site":
             archive = staging / "site.tar.gz"
             write_site_archive(source, archive)
+        elif kind == "postgres":
+            archive = staging / "database.dump"
+            with archive.open("xb") as stream:
+                postgres_run(["pg_dump", *POSTGRES_SOCKET, *POSTGRES_ARCHIVE, "-d", name], stdout=stream)
+            verify_postgres(archive)
         else:
             archive = staging / "database.sql"
             with archive.open("xb") as stream:
-                run(["mysqldump", "--protocol=socket", "--single-transaction", "--quick",
-                     "--no-tablespaces", "--hex-blob", "--skip-triggers", "--set-gtid-purged=OFF",
-                     name], stdout=stream, timeout=850)
+                maria = bool(shutil.which("mariadb-dump"))
+                dump = ["mariadb-dump" if maria else "mysqldump", "--protocol=socket",
+                        "--single-transaction", "--quick", "--no-tablespaces", "--hex-blob", "--skip-triggers"]
+                if not maria:
+                    dump.append("--set-gtid-purged=OFF")
+                run(dump + [name], stdout=stream, timeout=850)
         archive.chmod(0o600)
         metadata = dict(kind=kind, source=name, file=archive.name, digest=digest(archive))
         if kind == "site":
@@ -1218,7 +1358,7 @@ def create_backup(kind, name, requested):
     finally:
         if staging.exists():
             shutil.rmtree(staging)
-    return dict(message=f"Создана копия {name} · {target.name}")
+    return dict(backupID=target.name, message=f"Создана копия {name} · {target.name}")
 
 
 def restore_backup(request):
@@ -1231,13 +1371,19 @@ def restore_backup(request):
     require(digest(path) == meta["digest"], "Контрольная сумма не совпала. Восстановление остановлено.")
     if meta["kind"] == "site":
         return restore_site(path, meta.get("siteVersion"), request["action"] == "verify")
+    if meta["kind"] == "postgres":
+        verify_postgres(path)
+        if request["action"] == "verify":
+            return dict(message="SHA-256 совпадает. Архив PostgreSQL полностью прочитан.")
+        require(request["target"] != meta["source"], "Для восстановления выберите новое имя базы PostgreSQL.")
+        return restore_postgres(path, request["target"])
     if request["action"] == "verify":
         return dict(message="SHA-256 совпадает с контрольной суммой при создании.")
     name = request["target"]
     create_database(name)
     try:
         with path.open("rb") as stream:
-            run(["mysql", "--protocol=socket", "--binary-mode", "--database", name],
+            run([db_client(), "--protocol=socket", "--binary-mode", "--database", name],
                 stdin=stream, timeout=850)
     except Problem:
         # Never overwrite or drop a database that could now contain unrelated writes.
@@ -1266,6 +1412,8 @@ def handle(req):
         return journal(name)
     if action == "databases":
         return databases()
+    if action == "postgresDatabases":
+        return dict(databases=[dict(name=n, count=0, size=0, actionable=True) for n in postgres_databases()])
     if action == "createDatabase":
         return create_database(name)
     if action == "tables":
@@ -1287,7 +1435,7 @@ def main():
     os.umask(0o022)
     require(os.geteuid() == 0, "Для управления нужен вход под root.")
     req = json.loads(sys.stdin.buffer.readline(8192))
-    if req["action"] in {"sites", "services", "journal", "databases", "tables", "certificates", "backups", "verify"}:
+    if req["action"] in {"sites", "services", "journal", "databases", "postgresDatabases", "tables", "certificates", "backups", "verify"}:
         return handle(req)
     # Serialize mutations across app windows and clients on this server.
     with open("/run/serverboshqaruvi.lock", "a") as lock:

@@ -18,7 +18,8 @@ docker --context desktop-linux run --rm -i --init --pull=never --network=none \
     --env "DAYS=$days" \
     --add-host site.example.test:127.0.0.1 --add-host www.site.example.test:127.0.0.1 \
     --mount "type=bind,src=$PWD/ServerBoshqaruvi/Hosting.py,target=/opt/Hosting.py,readonly" \
-    --tmpfs /run/acmetest --tmpfs /etc/letsencrypt --tmpfs /var/lib/letsencrypt \
+    --mount "type=bind,src=$PWD/ServerBoshqaruvi/Operations/automation.py,target=/opt/automation.py,readonly" \
+    --tmpfs /run/acmetest --tmpfs /var/lib/letsencrypt \
     sb-pebble:qa12 sh -eu <<'TEST'
 cd /run/acmetest
 certbot --version
@@ -42,7 +43,7 @@ PEBBLE_AUTHZREUSE=0 PEBBLE_VA_NOSLEEP=1 pebble -config pebble.json >pebble.log 2
 service nginx start
 python3 -IB - <<'PY'
 from pathlib import Path
-import hashlib, http.client, importlib.util, os, ssl, time, urllib.request
+import hashlib, http.client, importlib.util, os, ssl, subprocess, time, urllib.request
 
 spec = importlib.util.spec_from_file_location("panel", "/opt/Hosting.py")
 panel = importlib.util.module_from_spec(spec)
@@ -52,7 +53,9 @@ api = ssl.create_default_context(cafile="root.pem")
 for i in range(30):
     try:
         with urllib.request.urlopen("https://localhost:15000/roots/0", context=api, timeout=2) as stream:
-            tls = ssl.create_default_context(cadata=stream.read().decode())
+            Path("issuing.pem").write_bytes(stream.read())
+            os.environ["SSL_CERT_FILE"] = "/run/acmetest/issuing.pem"
+            tls = ssl.create_default_context(cafile="issuing.pem")
         break
     except urllib.error.URLError:
         if i == 29:
@@ -118,6 +121,36 @@ else:
     assert after["id"] == before["id"] and challenges() == count
     assert "Сертификат не изменился" in result["message"]
     print("PASS renewal not due, no new challenge or fingerprint change")
+
+# Execute the self-contained task without the SSH process on a disposable CA.
+tasks = importlib.util.spec_from_file_location("tasks", "/opt/automation.py")
+jobs = importlib.util.module_from_spec(tasks)
+tasks.loader.exec_module(jobs)
+jobs.hosting = panel
+jobs.hosting_source = Path("/opt/Hosting.py").read_text().replace("https://acme-v02.api.letsencrypt.org/directory", panel.ACME_DIRECTORY)
+jobs.module_source = Path("/opt/automation.py").read_text()
+jobs.CRON.mkdir(exist_ok=True)
+job = dict(kind="tls", name=host, mode="cron", at="03:00", bucket="")
+jobs.install(job)
+folder = jobs.JOBS / jobs.job_id(job)
+subprocess.run(["/usr/bin/python3", "-IB", folder / "run.py"], check=True)
+assert "Проверено применение" in (folder / "status").read_text()
+updated = certificate()
+check_tls(updated)
+assert (updated["id"] != after["id"]) == (os.environ["DAYS"] == "1")
+print("PASS standalone scheduled renewal and verified TLS fingerprint")
+if os.environ["DAYS"] == "1":
+    jobs.perform("disable", dict(job="SSL · " + host))
+    jobs.DEPLOY.mkdir(parents=True, exist_ok=True)
+    job["mode"] = "deploy"
+    jobs.install(job)
+    subprocess.run(["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew",
+                    "--cert-name", host], check=True)
+    assert "Проверено применение" in (folder / "status").read_text()
+    applied = certificate()
+    assert applied["id"] != updated["id"]
+    check_tls(applied)
+    print("PASS Certbot deploy hook and live HTTPS after independent renewal")
 PY
 TEST
 done

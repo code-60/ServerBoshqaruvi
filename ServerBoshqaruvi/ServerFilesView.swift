@@ -537,6 +537,8 @@ private struct RemoteFileForm: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var text: String
+    @State private var cursor = "Стр. 1 · Стлб. 1"
+    @State private var findRequest = 0
     @State private var confirmDiscard = false
     @FocusState private var nameFocused: Bool
 
@@ -645,15 +647,19 @@ private struct RemoteFileForm: View {
             }
             if editingText {
                 VStack(spacing: 7) {
-                    PlainTextEditor(text: $text, editable: !files.busy)
+                    CodeEditor(text: $text, cursor: $cursor, findRequest: findRequest, editable: !files.busy)
                         .accessibilityLabel("Содержимое файла")
                         .frame(minHeight: 140, idealHeight: 226, maxHeight: 460)
                         .background(colors.panel)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(colors.border).allowsHitTesting(false))
                     HStack {
-                        Text("UTF-8")
+                        Button("Найти", systemImage: "magnifyingglass") { findRequest += 1 }
+                            .buttonStyle(.borderless).keyboardShortcut("f", modifiers: .command)
+                            .help("Найти в файле (⌘F)")
+                        Text(cursor).monospacedDigit()
                         Spacer()
+                        Text("UTF-8")
                         Text("\(text.utf8.count.formatted()) / \(SFTPClient.textLimit.formatted()) байт")
                             .monospacedDigit()
                     }
@@ -710,11 +716,13 @@ private struct RemoteFileForm: View {
 }
 
 // Keep punctuation and whitespace literal for source and configuration files.
-private struct PlainTextEditor: NSViewRepresentable {
+private struct CodeEditor: NSViewRepresentable {
     @Binding var text: String
+    @Binding var cursor: String
+    let findRequest: Int
     let editable: Bool
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text, cursor: $cursor) }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
@@ -725,6 +733,9 @@ private struct PlainTextEditor: NSViewRepresentable {
         editor.textContainerInset = NSSize(width: 8, height: 10)
         editor.isRichText = false
         editor.allowsUndo = true
+        editor.usesFindBar = true
+        editor.isIncrementalSearchingEnabled = true
+        editor.isAutomaticTextCompletionEnabled = false
         editor.isAutomaticQuoteSubstitutionEnabled = false
         editor.isAutomaticDashSubstitutionEnabled = false
         editor.isAutomaticSpellingCorrectionEnabled = false
@@ -732,21 +743,70 @@ private struct PlainTextEditor: NSViewRepresentable {
         editor.isAutomaticDataDetectionEnabled = false
         editor.isAutomaticLinkDetectionEnabled = false
         editor.string = text
+        context.coordinator.highlight(editor)
         editor.delegate = context.coordinator
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        (scroll.documentView as? NSTextView)?.isEditable = editable
+        guard let editor = scroll.documentView as? NSTextView else { return }
+        editor.isEditable = editable
+        if context.coordinator.lastRequest != findRequest {
+            context.coordinator.lastRequest = findRequest
+            editor.window?.makeFirstResponder(editor)
+            let sender = NSMenuItem()
+            sender.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
+            editor.performTextFinderAction(sender)
+        }
     }
 
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         let text: Binding<String>
 
-        init(text: Binding<String>) { self.text = text }
+        let cursor: Binding<String>
+        var lastRequest = 0
+
+        init(text: Binding<String>, cursor: Binding<String>) {
+            self.text = text
+            self.cursor = cursor
+        }
+
+        // Temporary layout attributes never reach the file or the undo stack.
+        private static let token = try? NSRegularExpression(
+            pattern: #"(//[^\r\n]*|#[^\r\n]*)|("[^"\r\n]*"|'[^'\r\n]*')|\b(function|return|const|let|var|class|def|import|if|else|for|while|try|catch|true|false|null|None|server|location|listen|include)\b|\b[0-9]+(?:\.[0-9]+)?\b"#
+        )
+
+        func highlight(_ editor: NSTextView) {
+            guard let layout = editor.layoutManager, let token = Self.token else { return }
+            let source = editor.string
+            let range = NSRange(location: 0, length: source.utf16.count)
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
+            guard range.length <= 131_072 else { return }
+            for result in token.matches(in: source, range: range) {
+                let color: NSColor
+                if result.range(at: 1).location != NSNotFound { color = .secondaryLabelColor }
+                else if result.range(at: 2).location != NSNotFound { color = .systemGreen }
+                else if result.range(at: 3).location != NSNotFound { color = .systemPurple }
+                else { color = .systemOrange }
+                layout.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: result.range)
+            }
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let editor = notification.object as? NSTextView else { return }
+            let index = editor.selectedRange().location
+            let source = editor.string as NSString
+            guard index <= source.length else { return }
+            let before = source.substring(to: index)
+            let line = before.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+            let column = before.reversed().prefix { !$0.isNewline }.count + 1
+            cursor.wrappedValue = "Стр. \(line) · Стлб. \(column)"
+        }
 
         func textDidChange(_ notification: Notification) {
-            if let editor = notification.object as? NSTextView { text.wrappedValue = editor.string }
+            guard let editor = notification.object as? NSTextView else { return }
+            text.wrappedValue = editor.string
+            highlight(editor)
         }
     }
 }

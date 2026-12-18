@@ -153,7 +153,7 @@ struct HostingForm: View {
         case .createSite, .editSite:
             siteSettings
         case .createDatabase:
-            TextField("Имя базы MySQL", text: $request.name)
+            TextField("Имя базы MySQL / MariaDB", text: $request.name)
             Text("Латинские буквы, цифры и знак подчёркивания, до 64 символов. Кодировка utf8mb4.")
         case .grant:
             TextField("Новый пользователь", text: $request.user)
@@ -189,7 +189,8 @@ struct HostingForm: View {
             if choosingSource {
                 Picker("Состав", selection: $request.kind) {
                     Text("Файлы сайта").tag("site")
-                    Text("База MySQL").tag("database")
+                    Text("MySQL / MariaDB").tag("database")
+                    Text("PostgreSQL").tag("postgres")
                 }
                 .pickerStyle(.segmented)
                 .disabled(loadingSources)
@@ -205,11 +206,17 @@ struct HostingForm: View {
             } else if request.kind == "site" {
                 Text(request.target).font(.caption.monospaced()).textSelection(.enabled)
             }
-            Text(request.kind == "site" ? "Сохраним публичную папку сайта, владельцев, группы, права и время изменения файлов." : "В дамп войдут структура и данные таблиц MySQL. Триггеры, процедуры и события исключены.")
+            if request.kind == "site" {
+                Text("Сохраним публичную папку сайта, владельцев, группы, права и время изменения файлов.")
+            } else if request.kind == "postgres" {
+                Text("Для PostgreSQL сохраним дамп базы. При восстановлении владельцы и разрешения исходной базы не переносятся.")
+            } else {
+                Text("В дамп войдут структура и данные таблиц MySQL / MariaDB. Триггеры, процедуры и события исключены.")
+            }
             Text("Копия и SHA-256 останутся в /var/backups/serverboshqaruvi. Скачать их можно в разделе «Бэкапы» через «Файлы».")
         case .restore:
-            if request.kind == "database" {
-                TextField("Имя новой базы MySQL", text: $request.target)
+            if request.kind == "database" || request.kind == "postgres" {
+                TextField(request.kind == "postgres" ? "Имя новой базы PostgreSQL" : "Имя новой базы MySQL / MariaDB", text: $request.target)
                 Text("Проверим SHA-256 и импортируем дамп в новую базу. Выберите свободное имя.")
             } else {
                 let backup = data?.backups?.first(where: { $0.name == request.name })
@@ -284,7 +291,8 @@ struct HostingForm: View {
         error = nil
         do {
             let sites = request.kind == "site"
-            let response = try await connection.manage(.init(action: sites ? .sites : .databases))
+            let dbAction: HostingRequest.Action = request.kind == "postgres" ? .postgresDatabases : .databases
+            let response = try await connection.manage(.init(action: sites ? .sites : dbAction))
             try Task.checkCancellation()
             if sites && response.readOnly == false {
                 for site in response.sites ?? [] where site.path.hasPrefix("/var/www/") || site.path.hasPrefix("/srv/www/") {

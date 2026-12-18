@@ -9,6 +9,24 @@ struct ServerWorkspaceView: View {
         case backups = "Бэкапы"
         case certificates = "SSL"
         case services = "Службы"
+        case stack = "Веб-стек и CMS"
+        case data = "Доступ и БД"
+        case network = "DNS и почта"
+        case security = "Защита"
+        case limits = "Лимиты"
+        case automation = "Расписание"
+
+        var module: String? {
+            switch self {
+            case .stack: "stack"
+            case .data: "data"
+            case .network: "network"
+            case .limits: "limits"
+            case .security: "security"
+            case .automation: "automation"
+            default: nil
+            }
+        }
 
         var id: Self { self }
 
@@ -21,6 +39,12 @@ struct ServerWorkspaceView: View {
             case .backups: "clock.arrow.circlepath"
             case .certificates: "lock.shield"
             case .services: "gearshape.2"
+            case .stack: "square.stack.3d.up"
+            case .data: "person.badge.key"
+            case .network: "envelope"
+            case .limits: "slider.horizontal.3"
+            case .security: "shield.lefthalf.filled"
+            case .automation: "calendar.badge.clock"
             }
         }
 
@@ -76,6 +100,11 @@ struct ServerWorkspaceView: View {
                         ServerFilesView(files: files)
                             .padding(compact ? 16 : 24)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let module = section.module, let session {
+                        OperationsView(module: module, title: section.rawValue, symbol: section.symbol,
+                                       server: server, connection: session, changing: $changing)
+                            .id(module)
+                            .padding(compact ? 16 : 24)
                     } else if let page = section.page, let session, let files {
                         HostingView(page: page, server: server, connection: session, filesBusy: files.busy,
                                     sslTarget: sslTarget, changing: $changing) { path in
@@ -217,6 +246,10 @@ struct ServerWorkspaceView: View {
                 .help(server.name + "\n" + server.endpoint)
                 Divider().padding(.bottom, 6)
                 ForEach(Section.allCases) { item in
+                    if item == .stack {
+                        Text("Управление").font(.caption.weight(.semibold)).foregroundStyle(palette.secondary)
+                            .padding(.top, 12).padding(.horizontal, 10).padding(.bottom, 3)
+                    }
                     if item == .backups {
                         Divider().padding(.vertical, 7)
                     }

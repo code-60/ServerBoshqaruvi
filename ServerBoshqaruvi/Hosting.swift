@@ -9,7 +9,7 @@ struct HostingError: LocalizedError {
 struct HostingRequest: Encodable, Identifiable, Sendable {
     enum Action: String, Encodable {
         case services, control, journal, sites, createSite, editSite
-        case databases, tables, createDatabase, grant
+        case databases, postgresDatabases, tables, createDatabase, grant
         case certificates, issue, attach, detach, renew
         case backups, backup, verify, restore
     }
@@ -50,6 +50,7 @@ struct HostingRequest: Encodable, Identifiable, Sendable {
         switch action {
         case .sites: "Сайты"
         case .databases: "Базы данных"
+        case .postgresDatabases: "PostgreSQL"
         case .certificates: "Сертификаты"
         case .services: "Службы"
         case .backups: "Бэкапы"
@@ -375,4 +376,28 @@ struct SiteMigrationReport {
         if !additional.isEmpty { problems.append(.additional) }
         issues = problems
     }
+}
+
+struct OperationsResponse: Decodable, Sendable {
+    struct Item: Decodable, Sendable {
+        let title, subtitle: String
+    }
+
+    struct Action: Identifiable, Decodable, Sendable {
+        let id, title, hint: String
+        let fields: [Field]
+    }
+
+    struct Field: Decodable, Sendable {
+        let key, title: String
+        let kind, value: String?
+        let options: [String]?
+        let optional: Bool?
+
+        var initial: String { value ?? (optional == true ? "" : options?.first ?? "") }
+    }
+
+    let items: [Item]?
+    let actions: [Action]?
+    let message, warning, error: String?
 }

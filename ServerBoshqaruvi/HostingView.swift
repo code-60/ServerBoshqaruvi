@@ -285,7 +285,7 @@ struct HostingView: View {
     @ViewBuilder private func databases(_ response: HostingResponse) -> some View {
         let all = response.databases ?? []
         let items = all.filter { matches($0.name) }
-        filterBar("MySQL · локальный сокет", count: items.count)
+        filterBar("MySQL / MariaDB · локальный сокет", count: items.count)
         if items.isEmpty { empty(query.isEmpty ? "Базы не найдены" : "Нет совпадений", symbol: "cylinder") }
         ForEach(items) { db in
             card(db.name, symbol: "cylinder", subtitle: bytes(db.size) + "  ·  Таблиц и представлений " + String(db.count)) {
@@ -378,13 +378,16 @@ struct HostingView: View {
 
     @ViewBuilder private func sslControls(_ site: HostingResponse.Site, response: HostingResponse) -> some View {
         let certs = response.choices(for: site.name)
+        let imported = site.certificate.hasPrefix("sb-manual-")
         let active = response.certificates?.first {
-            $0.name == site.certificate && $0.selectable == true
+            ($0.name == site.certificate && $0.selectable == true) ||
+                (imported && $0.linkedSites.contains(site.name))
         }
         let available = certs.filter { $0.name != site.certificate }
         let linked = !site.certificate.isEmpty
         let inactive = response.certificates?.first { !linked && $0.selectable == true && $0.name == site.name }
-        let label = linked ? site.certificate : (site.tls ? "Привязка не определена" : "Сертификат не подключён")
+        let bound = imported ? "Свой сертификат · ручное продление" : site.certificate
+        let label = linked ? bound : (site.tls ? "Привязка не определена" : "Сертификат не подключён")
         card(site.name, symbol: linked ? "lock" : "lock.open", subtitle: label) {
             if !site.aliases.isEmpty {
                 Text("Псевдонимы · " + site.aliases.joined(separator: ", "))
@@ -492,8 +495,9 @@ struct HostingView: View {
         }
         ForEach(items) { backup in
             let site = backup.kind == "site"
+            let engine = backup.kind == "postgres" ? "PostgreSQL" : "MySQL / MariaDB"
             card(backup.source, symbol: site ? "globe" : "cylinder",
-                 subtitle: (site ? "Файлы сайта" : "MySQL") + "  ·  " + backup.time + "  ·  " + bytes(backup.size)) {
+                 subtitle: (site ? "Файлы сайта" : engine) + "  ·  " + backup.time + "  ·  " + bytes(backup.size)) {
                 if site {
                     Label(backup.hasMetadata ? "Владельцы, права и время изменения сохранены"
                                              : "Старая копия без точного восстановления прав",

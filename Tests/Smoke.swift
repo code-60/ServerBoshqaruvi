@@ -52,6 +52,11 @@ enum Smoke {
         let overview = try await session.loadOverview()
         try check(overview.os.contains("Ubuntu 24.04") && overview.memoryTotal > 0 && !overview.disks.isEmpty
                   && overview.services.isSuperset(of: [.nginx, .mysql]), "overview")
+        for module in ["stack", "data", "network", "security", "limits", "automation"] {
+            let result = try await session.operations(module)
+            guard result.items != nil, let actions = result.actions else { throw Failure(phase: "Missing inventory " + module) }
+            print("SSH " + module + " · \(result.items?.count ?? 0) items · \(actions.count) actions")
+        }
         let sftp = try await session.openSFTP()
         defer { sftp.close() }
         let remote = "/root/smoke/пример.bin"
@@ -133,6 +138,17 @@ enum Smoke {
         try check(try await sftp.directory(home).files.map(\.name) == [binary.name], "folder removal")
         print("PASS SFTP folder, UTF-8 editor, permissions, conflicts, links, size limits and removal")
 
+        let web = "web.example.test"
+        let created = try await session.operations("stack", action: "domain",
+                                                   values: ["engine": "nginx", "name": web, "www": "Да"])
+        try check(created.message != nil, "stack action")
+        let list = try await session.manage(.init(action: .sites))
+        try check(list.sites?.contains(where: { $0.name == web && $0.managed }) == true, "stack inventory")
+        do {
+            _ = try await session.operations("security", action: "allowWeb", values: ["port": "22"])
+            throw Failure(phase: "unknown firewall action accepted")
+        } catch is HostingError {}
+        print("PASS native module actions, domain creation and firewall rejection")
         let host = "smoke.example.test"
         _ = try await session.manage(.init(action: .createSite, name: host, mode: "8.3"))
         let sites = try await session.manage(.init(action: .sites))
@@ -161,7 +177,19 @@ enum Smoke {
         let tables = try await session.manage(.init(action: .tables, name: "smoke_seed"))
         try check(tables.tables?.contains { $0.name == "orders" && !$0.view } == true
                   && tables.tables?.contains { $0.name == "summary" && $0.view } == true, "tables and views")
-        for (kind, source) in [("database", "smoke_seed"), ("site", host)] {
+        var sources = [("database", "smoke_seed"), ("site", host)]
+        if ProcessInfo.processInfo.environment["SB_SMOKE_POSTGRES"] == "1" {
+            let postgres = try await session.manage(.init(action: .postgresDatabases))
+            try check(postgres.databases?.contains { $0.name == "smoke_pg" } == true, "PostgreSQL inventory")
+            _ = try await session.operations("data", action: "pgCreate", values: ["database": "new_pg"])
+            let target = ["job": "PostgreSQL · smoke_pg"]
+            _ = try await session.operations("automation", action: "postgres", values: ["name": "smoke_pg", "at": "02:17"])
+            _ = try await session.operations("automation", action: "run", values: target)
+            _ = try await session.operations("automation", action: "disable", values: target)
+            print("PASS PostgreSQL creation, scheduling, run and disable")
+            sources.append(("postgres", "smoke_pg"))
+        }
+        for (kind, source) in sources {
             _ = try await session.manage(.init(action: .backup, name: source, kind: kind))
             let response = try await session.manage(.init(action: .backups))
             guard let copy = response.backups?.first(where: { $0.kind == kind && $0.source == source }),
@@ -173,7 +201,7 @@ enum Smoke {
         }
         let again = try await session.loadOverview()
         try check(again.os == overview.os && session.isActive && sftp.isActive, "shared session")
-        print("PASS MySQL, both backups, SHA-256 and restores; all sections shared one SSH session")
+        print("PASS MySQL, backups, SHA-256 and restores; all sections shared one SSH session")
     }
 
     static func checkDownload(_ copy: HostingResponse.Backup, _ sftp: SFTPClient, _ work: URL) async throws {
@@ -192,7 +220,7 @@ enum Smoke {
         try check(try fm.contentsOfDirectory(atPath: dest.path).isEmpty, "cancelled export cleanup")
 
         let local = try await sftp.downloadBackup(copy, into: dest) { _, _ in }
-        let file = copy.kind == "site" ? "site.tar.gz" : "database.sql"
+        let file = copy.kind == "site" ? "site.tar.gz" : (copy.kind == "postgres" ? "database.dump" : "database.sql")
         let payload = local.appending(path: file)
         let contents = try Data(contentsOf: payload)
         try check(contents.count == copy.size, "payload size")

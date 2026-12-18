@@ -129,6 +129,31 @@ struct SSHConnection: Sendable {
         return response
     }
 
+    func operations(_ module: String, action: String = "", values: [String: String] = [:]) async throws -> OperationsResponse {
+        struct Input: Encodable {
+            let module, hosting, action: String
+            let values: [String: String]
+        }
+        guard ["stack", "data", "network", "security", "limits", "automation"].contains(module),
+              let script = Bundle.main.url(forResource: "runner", withExtension: "py", subdirectory: "Operations"),
+              let source = Bundle.main.url(forResource: module, withExtension: "py", subdirectory: "Operations"),
+              let shared = Bundle.main.url(forResource: "Hosting", withExtension: "py") else {
+            throw HostingError(message: "Не удалось найти модуль в приложении. Проверьте комплектность сборки.")
+        }
+        var input = try Data(contentsOf: script)
+        let command = "python3 -IB -c 'import sys; exec(sys.stdin.buffer.read(\(input.count)))'"
+        let request = try Input(module: String(contentsOf: source, encoding: .utf8),
+                                hosting: String(contentsOf: shared, encoding: .utf8), action: action, values: values)
+        input.append(try JSONEncoder().encode(request))
+        input.append(10)
+        let result = try await execute(command, input: input, timeoutSeconds: action.isEmpty ? 90 : 1200)
+        guard let response = try? JSONDecoder().decode(OperationsResponse.self, from: Data(result.utf8)) else {
+            throw SSHFailure.panelUnavailable
+        }
+        if let error = response.error { throw HostingError(message: error) }
+        return response
+    }
+
     private func execute(_ command: String, input: Data? = nil, timeoutSeconds: Int64) async throws -> String {
         let loop = channel.eventLoop
         let result = loop.makePromise(of: String.self)
@@ -355,14 +380,15 @@ extension SFTPClient {
         }
         guard backup.name.range(of: #"^[0-9]{8}-[0-9]{6}-[a-f0-9]{12}\z"#, options: .regularExpression) != nil,
               backup.path == "/var/backups/serverboshqaruvi/" + backup.name,
-              ["site", "database"].contains(backup.kind), let digest = backup.digest, digest.count == 64,
+              ["site", "database", "postgres"].contains(backup.kind), let digest = backup.digest, digest.count == 64,
               backup.size >= 0 else {
             throw HostingError(message: "Не удалось проверить описание копии. Обновите список.")
         }
         let destination = folder.appending(path: backup.name, directoryHint: .isDirectory)
         let occupied = HostingError(message: "Копия \(backup.name) уже есть в этой папке. Выберите другую папку.")
         guard !FileManager.default.fileExists(atPath: destination.path) else { throw occupied }
-        let payload = backup.kind == "site" ? "site.tar.gz" : "database.sql"
+        let databaseFile = backup.kind == "postgres" ? "database.dump" : "database.sql"
+        let payload = backup.kind == "site" ? "site.tar.gz" : databaseFile
         let contents = try await directory(backup.path)
         guard contents.path == backup.path,
               let description = contents.files.first(where: { $0.name == "manifest.json" }),
