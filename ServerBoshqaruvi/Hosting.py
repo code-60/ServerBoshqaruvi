@@ -1,4 +1,5 @@
 """One request per SSH channel. Ubuntu 24.04, standard library only."""
+import configparser
 import datetime
 import time
 from collections import defaultdict
@@ -24,6 +25,7 @@ ISP_APACHE = re.compile(r"apache2-isp[-@]php([0-9])([0-9]+)")
 ENABLED = ETC / "nginx/sites-enabled"
 WEB = Path("/var/www")
 CERTS = Path("/etc/letsencrypt/live")
+ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
 BACKUPS = Path("/var/backups/serverboshqaruvi")
 SERVICES = ("nginx", "apache2", "mysql", "mariadb", "redis-server", "certbot.timer")
 DOMAIN = re.compile(r"(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -615,10 +617,12 @@ def configure_site(request):
     aliases = site_aliases(name, request.get("www", bool(site["aliases"])))
     spa = request.get("spa", site["spa"])
     require(type(spa) is bool and not (spa and mode), "Режим SPA доступен только для статического сайта.")
-    check_names = site["certificate"] and (aliases or site["aliases"])
+    check_names = site["certificate"] and aliases != site["aliases"]
     site.update(mode=mode, spa=spa, aliases=aliases)
     if check_names:
         check_web_stack()
+        if aliases:
+            check_dates(lineage_certificate(site["certificate"]))
         check_certificate_names(site, site["certificate"])
     return apply_site(site, create)
 
@@ -644,6 +648,82 @@ def certificate_info(path):
                       if DOMAIN.fullmatch(name.lower().rstrip(".").removeprefix("*."))})
     return dict(id=fingerprint[1].replace(":", "").lower(), domains=domains,
                 starts=ssl.cert_time_to_seconds(start[1]), expires=ssl.cert_time_to_seconds(end[1]))
+
+
+def renewal_schedule():
+    # An active scheduler is evidence of a check, not proof of issuance or deployment.
+    for timer in ("certbot.timer", "snap.certbot.renew.timer"):
+        try:
+            if service_status(timer) == "active":
+                return f"Проверка продления · активен {timer}."
+        except Problem:
+            continue
+    for file in [ETC / "cron.d/certbot", ETC / "crontab"]:
+        try:
+            if file.is_symlink() or not file.is_file() or file.stat().st_size > 65536:
+                continue
+            for line in file.read_text().splitlines():
+                job = line.partition("#")[0].strip()
+                if not re.search(r"\bcertbot\s+(?:-[\w-]+\s+)*renew\b", job):
+                    continue
+                if SYSTEMD and "/run/systemd/system" in job and "! -d" in job:
+                    continue
+                if service_status("cron") == "active":
+                    return "В cron есть команда продления Certbot. Проверьте её условия и журнал."
+        except (OSError, UnicodeError, Problem):
+            continue
+    return "Задание продления Certbot не подтверждено. Проверьте таймер или cron."
+
+
+def renewal_problem(site, cert, leaf):
+    name = site["name"]
+    names = {name, *site["aliases"]}
+    if site["certificate"] not in ("", name) or set(cert["linkedSites"]) - {name}:
+        return "Общий сертификат нужно продлевать у его владельца."
+    if not leaf or leaf["id"] != cert["id"]:
+        return "Для продления нужен тот же сертификат в cert.pem и fullchain.pem."
+    if set(cert["domains"]) != names:
+        return "Для продления набор имён сертификата должен совпадать с именами сайта."
+    path = CERTS.parent / "renewal" / (name + ".conf")
+    try:
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > 65536:
+            return "Не найден обычный файл продления Certbot для этого сайта."
+        # Certbot writes a ConfigObj file with top-level paths and a nested [[webroot_map]].
+        config = configparser.ConfigParser(interpolation=None, delimiters=("=",), inline_comment_prefixes=("#",))
+        config.read_string("[lineage]\n" + path.read_text())
+        params = config["renewalparams"]
+        if (params.get("authenticator") != "webroot" or params.get("server") != ACME_DIRECTORY
+                or params.get("installer", "None") != "None"):
+            return "Поддерживается продление Let’s Encrypt через webroot без внешнего установщика."
+        for field in ("cert", "chain", "fullchain", "privkey"):
+            if config["lineage"].get(field) != str(CERTS / name / (field + ".pem")):
+                return "Пути выпуска в настройках Certbot не совпадают с выбранным сертификатом."
+        mapping = dict(config["[webroot_map]"]) if "[webroot_map]" in config else {}
+        roots = {v.strip().rstrip("/") for v in params.get("webroot_path", "").split(",") if v.strip()}
+        expected = site["path"]
+        if ((mapping and (set(mapping) != names or any(v.rstrip("/") != expected for v in mapping.values())))
+                or (roots and roots != {expected}) or not (mapping or roots)):
+            return "Имена или папка проверки Certbot отличаются от настроек сайта."
+    except (OSError, RuntimeError, UnicodeError, KeyError, configparser.Error):
+        return "Не удалось прочитать настройки продления Certbot."
+    return ""
+
+
+def issue_problem(site, certificates, skipped):
+    if skipped:
+        return "Список сертификатов неполный. Проверьте пропущенные файлы."
+    name = site["name"]
+    if os.path.lexists(CERTS / name) or os.path.lexists(CERTS.parent / "renewal" / (name + ".conf")):
+        return "В Certbot уже есть выпуск с этим именем."
+    now = time.time()
+    for item in certificates:
+        if not item.get("selectable") or not (item["starts"] <= now < item["expires"]):
+            continue
+        domains = item["domains"]
+        if all(host in domains or "*." + host.partition(".")[2] in domains
+               for host in [name, *site["aliases"]]):
+            return "Подключите имеющийся сертификат, который подходит для всех имён сайта."
+    return ""
 
 
 def certificate_inventory():
@@ -690,37 +770,46 @@ def certificate_inventory():
         if not response["readOnly"] and Path(value).parent.parent == CERTS:
             cert["selectable"] = (Path(value).name == "fullchain.pem" and not Path(value).parent.is_symlink()
                                   and bool(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", label)))
-            cert["renewable"] = response["certbot"]
+            cert["renewable"] = False
         if cert.get("selectable") or cert["id"] not in certificates:
             certificates[cert["id"]] = cert
     for fingerprint, cert in certificates.items():
         cert["linkedSites"] = sorted(linked[fingerprint])
     items = sorted(certificates.values(), key=lambda cert: (cert["expires"], cert["name"], cert["id"]))
+    managed = [site for site in sites if site["managed"] and not response["readOnly"]]
+    if managed and response["certbot"]:
+        response["certbotSchedule"] = renewal_schedule()
+        by_name = {cert["name"]: cert for cert in items if cert.get("selectable")}
+        for site in managed:
+            if not site["certificate"]:
+                site["issueWarning"] = issue_problem(site, items, skipped)
+            current = site["certificate"] or site["name"]
+            if cert := by_name.get(current):
+                leaf = public_certificate_path(str(CERTS / current / "cert.pem"))
+                issue = renewal_problem(site, cert, by_path.get(leaf))
+                if not issue and skipped:
+                    issue = "Для продления проверьте пропущенные файлы и привязки."
+                site["renewalWarning"] = issue
+                if not issue:
+                    cert["renewable"] = True
     response.update(certificates=items, skipped=len(skipped))
     return response
 
 
-def available_certificates():
-    # Check private key availability only during an explicitly requested change.
-    result = []
-    for folder in sorted(CERTS.glob("*")):
-        if (not folder.is_dir() or folder.is_symlink()
-                or not re.fullmatch(r"[A-Za-z0-9._-]+", folder.name)):
-            continue
-        cert = folder / "fullchain.pem"
-        key = folder / "privkey.pem"
-        if not cert.is_file() or not key.is_file():
-            continue
-        info = run(["openssl", "x509", "-in", str(cert), "-noout", "-enddate", "-ext",
-                    "subjectAltName"], check=False)
-        if info.returncode:
-            continue
-        match = re.search(r"notAfter=(.+)", info.stdout)
-        if not match:
-            continue
-        result.append(dict(name=folder.name, expires=ssl.cert_time_to_seconds(match.group(1)),
-                           domains=re.findall(r"DNS:([^,\s]+)", info.stdout)))
-    return result
+def lineage_certificate(name):
+    require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", name), "Проверьте имя сертификата.")
+    folder = CERTS / name
+    path = public_certificate_path(str(folder / "fullchain.pem"))
+    require(path and not folder.is_symlink(), "Сертификат недоступен. Обновите список.")
+    try:
+        return certificate_info(path)
+    except (OSError, ValueError, OverflowError):
+        raise Problem("Сертификат не читается. Обновите список.")
+
+
+def check_dates(details):
+    require(details["starts"] <= time.time() < details["expires"],
+            "Сертификат недействителен на текущую дату.")
 
 
 def check_certificate_names(site, certificate):
@@ -734,60 +823,92 @@ def check_certificate_names(site, certificate):
         require("does match certificate" in match, f"Сертификат не подходит для домена {host}.")
 
 
+def check_acme_site(site, action, selected):
+    current = nginx_dump()
+    section = f"# configuration file {config_path(site['name'])}:"
+    require(section in current, "Nginx не подключает конфигурацию сайта.")
+    check_site_names(site, current)
+    inventory = certificate_inventory()
+    require(not inventory["readOnly"] and inventory["certbot"], "Для выпуска и продления нужен Certbot.")
+    fresh = next((s for s in inventory["sites"] if s["managed"] and s["name"] == site["name"]), None)
+    require(fresh and all(fresh[k] == v for k, v in site.items()), "Настройки сайта изменились. Обновите список.")
+    if action == "issue":
+        require(not site["certificate"], "Для сайта уже настроен HTTPS.")
+        require(not fresh["issueWarning"], fresh["issueWarning"])
+        return
+    require(site["certificate"] in ("", site["name"]), "Общий сертификат нужно продлевать у его владельца.")
+    warning = fresh.get("renewalWarning", "Не удалось проверить выпуск Certbot. Обновите список.")
+    require(not warning, warning)
+    require(any(cert["name"] == site["name"] and cert["id"] == selected and cert.get("renewable")
+                for cert in inventory["certificates"]), "Сертификат изменился. Обновите список.")
+    # The effective Nginx dump may include additional hosts outside our inventory.
+    for block in re.split(r"(?m)(?=^# configuration file )", current):
+        if block.partition("\n")[0] != section:
+            require(str(CERTS / site["name"]) + "/" not in re.sub(r"(?m)#.*$", "", block),
+                    "Этот выпуск используется в другой конфигурации Nginx.")
+
+
 def update_tls(request):
     check_web_stack()
     name = request["name"]
     site = managed_site(name)
     action = request["action"]
-    if "previous" in request:
-        require(site["certificate"] == request["previous"], "Привязка SSL изменилась. Обновите список.")
+    require(site["certificate"] == request.get("previous", ""),
+            "Привязка SSL изменилась. Обновите список.")
+    require(request.get("www", False) is bool(site["aliases"]), "Имена сайта изменились. Обновите список.")
     if action == "detach":
         require(site["certificate"], "Сайт уже работает по HTTP.")
         site["certificate"] = ""
         return apply_site(site)
-    cert = request.get("certificate", "")
-    if action in ("attach", "renew") and "certificateID" in request:
-        selected = cert if action == "attach" else site["certificate"]
-        require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", selected), "Проверьте имя сертификата.")
-        path = public_certificate_path(str(CERTS / selected / "fullchain.pem"))
-        require(path, "Сертификат недоступен. Обновите список.")
-        try:
-            details = certificate_info(path)
-        except (OSError, ValueError, OverflowError):
-            raise Problem("Сертификат не читается. Обновите список.")
-        require(details["id"] == request["certificateID"], "Сертификат изменился. Обновите список.")
-        require(action == "renew" or details["starts"] <= time.time() < details["expires"],
-                "Сертификат недействителен на текущую дату.")
+    cert = request.get("certificate", "") if action == "attach" else name
+    selected = request.get("certificateID", "")
+    if action in ("attach", "renew"):
+        require(re.fullmatch("[0-9a-f]{64}", selected), "Для проверки нужен SHA-256 сертификата. Обновите список.")
+        details = lineage_certificate(cert)
+        require(details["id"] == selected, "Сертификат изменился. Обновите список.")
+        if action == "attach":
+            check_dates(details)
+        require((CERTS / cert / "privkey.pem").is_file(), "Закрытый ключ недоступен.")
+        check_certificate_names(site, cert)
     if action == "issue":
         mail = request["email"]
         require(re.fullmatch(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", mail)
                 and len(mail) <= 254, "Проверьте адрес электронной почты.")
         require(request.get("terms") is True, "Требуется согласие с условиями Let's Encrypt.")
-        require(not site["certificate"] and not os.path.lexists(CERTS / name)
-                and not (CERTS.parent / "renewal" / (name + ".conf")).exists(),
-                "Сертификат уже существует. Используйте подключение или продление.")
-        check_site_names(site, nginx_dump() if site["aliases"] else "")
+        check_acme_site(site, action, selected)
         domains = [arg for host in [name, *site["aliases"]] for arg in ("-d", host)]
         run(["certbot", "certonly", "--non-interactive", "--webroot", "-w", site["path"],
              *domains, "--cert-name", name, "--email", mail, "--agree-tos",
-             "--server", "https://acme-v02.api.letsencrypt.org/directory"], timeout=240)
-        cert = name
+             "--server", ACME_DIRECTORY], timeout=240)
     elif action == "renew":
-        cert = site["certificate"]
-        require(cert and cert == name, "Для общего сертификата используйте его исходный способ продления.")
-        check_site_names(site, nginx_dump() if site["aliases"] else "")
-        if site["aliases"]:
-            check_certificate_names(site, cert)
-        run(["certbot", "renew", "--non-interactive", "--cert-name", cert], timeout=240)
-    require(cert in [item["name"] for item in available_certificates()], "Сертификат или закрытый ключ недоступен.")
-    file = str(CERTS / cert / "fullchain.pem")
-    run(["openssl", "x509", "-in", file, "-checkend", "0", "-noout"])
-    check_certificate_names(site, cert)
-    site["certificate"] = cert
-    result = apply_site(site)
+        check_acme_site(site, action, selected)
+        run(["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew",
+             "--cert-name", name], timeout=240)
+
+    # Certbot can return zero without changing anything. It can also take long
+    # enough for the site settings to change outside this SSH session.
+    check_web_stack()
+    require(managed_site(name) == site, "Настройки сайта изменились. Проверьте сертификат и обновите список.")
+    final = lineage_certificate(cert)
+    if action == "attach":
+        require(final["id"] == selected, "Сертификат изменился. Обновите список.")
+    else:
+        require((CERTS / cert / "privkey.pem").is_file(), "Закрытый ключ недоступен.")
+        check_certificate_names(site, cert)
+    check_dates(final)
     if action == "renew":
-        return dict(message="Certbot проверил срок и выполнил продление при необходимости. Nginx перечитал сертификат.")
-    return result
+        changed = final["id"] != selected
+        state = "Сертификат обновлён." if changed else "Проверка завершена. Сертификат не изменился."
+        if not site["certificate"]:
+            return dict(message=state + " HTTPS остаётся отключённым.")
+        # Reload the bound certificate without rewriting the site's configuration.
+        try:
+            control("nginx", "reload")
+        except Problem as error:
+            raise Problem(state + " Не удалось перечитать файлы Nginx. " + str(error)) from error
+        return dict(message=state + " Nginx перечитал файлы.")
+    site["certificate"] = cert
+    return apply_site(site)
 
 
 def database_actionable(name):
@@ -832,11 +953,29 @@ def existing_database(name):
 
 
 def database_details(name):
-    tables = sql("SHOW FULL TABLES FROM " + existing_database(name))
-    access = sql("SELECT DISTINCT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES "
-                 f"WHERE REPLACE(TABLE_SCHEMA, CHAR(92), '')='{name}'")
-    return dict(detail="Прямые права на базу\n" + ("\n".join(access) or "Нет отдельных назначений")
-                + "\n\nТаблицы и представления\n" + ("\n".join(tables) or "База пуста"))
+    existing_database(name)
+    # Protect identifiers from the batch client's escaping of tabs and newlines.
+    rows = sql(f"""SELECT HEX(CONVERT(TABLE_NAME USING utf8mb4)), TABLE_TYPE,
+                 COALESCE(DATA_LENGTH,0)+COALESCE(INDEX_LENGTH,0)
+                 FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA='{name}'
+                 ORDER BY TABLE_NAME LIMIT 2001""")
+    grants = sql(f"""SELECT HEX(CONVERT(GRANTEE USING utf8mb4)), PRIVILEGE_TYPE, IS_GRANTABLE
+                   FROM information_schema.SCHEMA_PRIVILEGES
+                   WHERE BINARY REPLACE(TABLE_SCHEMA, CHAR(92), '')='{name}'
+                   ORDER BY GRANTEE, PRIVILEGE_TYPE LIMIT 5001""")
+    tables = []
+    for row in rows[:2000]:
+        label, kind, size = row.split("\t")
+        tables.append(dict(name=bytes.fromhex(label).decode(), view=kind == "VIEW", size=int(size)))
+    accounts = {}
+    for row in grants[:5000]:
+        who, privilege, grantable = row.split("\t")
+        account = bytes.fromhex(who).decode()
+        entry = accounts.setdefault(account, dict(name=account, privileges=[], grantable=False))
+        entry["privileges"].append(privilege)
+        entry["grantable"] |= grantable == "YES"
+    return dict(tables=tables, accounts=list(accounts.values()), moreTables=len(rows) > 2000,
+                moreGrants=len(grants) > 5000)
 
 
 def grant_access(request):
@@ -897,7 +1036,7 @@ def backup_list():
             content = read_manifest(folder)
             items.append(dict(name=folder.name, path=str(folder), kind=content["kind"],
                               source=content["source"], size=(folder / content["file"]).stat().st_size,
-                              metadata=content.get("siteVersion") == 2))
+                              digest=content["digest"], metadata=content.get("siteVersion") == 2))
         except (OSError, Problem):
             skipped += 1
     return dict(backups=items, skipped=skipped)

@@ -99,7 +99,11 @@ class HostingTests(unittest.TestCase):
 
     def test_certbot_webroot_and_scoped_renewal(self):
         self.run_command.return_value.stdout = "Hostname does match certificate"
-        with patch.object(panel, "available_certificates", return_value=[dict(name=self.domain)]), \
+        folder = panel.CERTS / self.domain
+        folder.mkdir()
+        (folder / "privkey.pem").touch()
+        with patch.object(panel, "lineage_certificate", return_value=dict(id="a" * 64, starts=0, expires=10**11)), \
+                patch.object(panel, "check_acme_site"), patch.object(panel, "control"), \
                 patch.object(panel, "apply_site") as apply:
             panel.handle(dict(action="issue", name=self.domain, email="admin@example.test", terms=True))
             args = self.run_command.call_args_list[0].args[0]
@@ -109,9 +113,12 @@ class HostingTests(unittest.TestCase):
             self.assertEqual(apply.call_args.args[0]["certificate"], self.domain)
             self.config.write_bytes(panel.nginx_config(self.domain, "", True, self.domain))
             self.run_command.reset_mock()
-            panel.handle(dict(action="renew", name=self.domain))
-            self.assertEqual(self.run_command.call_args_list[0].args[0],
-                             ["certbot", "renew", "--non-interactive", "--cert-name", self.domain])
+            result = panel.handle(dict(action="renew", name=self.domain, previous=self.domain,
+                                       certificateID="a" * 64))
+            self.assertIn("не изменился", result["message"])
+            self.run_command.assert_any_call(
+                ["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew",
+                 "--cert-name", self.domain], timeout=240)
 
     def test_legacy_panel_actions_never_fall_back_to_direct_changes(self):
         with patch.object(panel, "configure_site") as configure, patch.object(panel, "update_tls") as tls:
@@ -506,7 +513,7 @@ class SiteInventoryTests(unittest.TestCase):
             return panel.subprocess.CompletedProcess(args, 0, stdout=text)
 
         self.run_command.side_effect = openssl
-        with patch.object(panel, "available_certificates", side_effect=AssertionError), \
+        with patch.object(panel, "lineage_certificate", side_effect=AssertionError), \
                 patch.object(panel, "update_tls", side_effect=AssertionError):
             result = panel.handle({"action": "certificates"})
         self.assertTrue(result["readOnly"])

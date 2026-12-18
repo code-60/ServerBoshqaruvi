@@ -84,6 +84,7 @@ struct HostingResponse: Decodable, Sendable {
         let aliases: [String]
         let spa: Bool?
         let expires: TimeInterval?
+        let issueWarning, renewalWarning: String?
         var id: String { [engine, name, path, String(managed)].joined(separator: "\n") }
         var names: [String] { [name] + aliases }
         var hasWWW: Bool { aliases.contains("www." + name) }
@@ -109,6 +110,22 @@ struct HostingResponse: Decodable, Sendable {
             return managed ? "HTTP" : "SSL не обнаружен"
         }
     }
+    struct DatabaseTable: Decodable, Identifiable {
+        let name: String
+        let view: Bool
+        let size: Int64
+        var id: Data { Data(name.utf8) }
+    }
+    struct DatabaseAccount: Decodable, Identifiable {
+        let name: String
+        let privileges: [String]
+        let grantable: Bool
+        var id: Data { Data(name.utf8) }
+    }
+    let tables: [DatabaseTable]?
+    let accounts: [DatabaseAccount]?
+    let moreTables, moreGrants: Bool?
+
     struct Database: Decodable, Identifiable {
         let name: String
         let size, count: Int64
@@ -153,6 +170,7 @@ struct HostingResponse: Decodable, Sendable {
         let name, path, kind, source: String
         let size: Int64
         let metadata: Bool?
+        let digest: String?
         var id: String { name }
         var hasMetadata: Bool { kind == "site" && metadata == true }
         var time: String {
@@ -174,10 +192,26 @@ struct HostingResponse: Decodable, Sendable {
     let journal, readOnly: Bool?
     let skipped: Int?
     let certbot: Bool?
+    let certbotSchedule: String?
 
     var sslSites: [Site] {
         guard readOnly == false else { return [] }
         return (sites ?? []).filter(\.managed)
+    }
+
+    func renewalCertificate(for site: Site) -> Certificate? {
+        guard certbot == true, skipped == 0, sslSites.contains(site),
+              site.renewalWarning == "", site.certificate.isEmpty || site.certificate == site.name else { return nil }
+        return certificates?.first {
+            $0.name == site.name && $0.selectable == true && $0.renewable == true
+                && Set($0.domains) == Set(site.names) && $0.linkedSites.allSatisfy { $0 == site.name }
+        }
+    }
+
+    func canIssue(for site: Site) -> Bool {
+        guard certbot == true, skipped == 0, sslSites.contains(site), !site.tls,
+              site.certificate.isEmpty, site.issueWarning == "" else { return false }
+        return choices(for: site.name).isEmpty
     }
 
     func choices(for name: String) -> [Certificate] {

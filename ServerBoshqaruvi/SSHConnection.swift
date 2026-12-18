@@ -1,3 +1,4 @@
+import Darwin
 import CryptoKit
 import Foundation
 import NIOCore
@@ -341,5 +342,71 @@ private final class CommandHandler: ChannelInboundHandler {
     func handlerRemoved(context: ChannelHandlerContext) {
         result?.fail(SSHFailure.connectionLost)
         result = nil
+    }
+}
+
+// Both files travel over the authenticated connection. Publish a backup on the Mac only after verification.
+extension SFTPClient {
+    func downloadBackup(_ backup: HostingResponse.Backup, into folder: URL,
+                        progress: @Sendable (UInt64, UInt64) async -> Void) async throws -> URL {
+        struct Manifest: Decodable {
+            let kind, source, file, digest: String
+            let siteVersion: Int?
+        }
+        guard backup.name.range(of: #"^[0-9]{8}-[0-9]{6}-[a-f0-9]{12}\z"#, options: .regularExpression) != nil,
+              backup.path == "/var/backups/serverboshqaruvi/" + backup.name,
+              ["site", "database"].contains(backup.kind), let digest = backup.digest, digest.count == 64,
+              backup.size >= 0 else {
+            throw HostingError(message: "Не удалось проверить описание копии. Обновите список.")
+        }
+        let destination = folder.appending(path: backup.name, directoryHint: .isDirectory)
+        let occupied = HostingError(message: "Копия \(backup.name) уже есть в этой папке. Выберите другую папку.")
+        guard !FileManager.default.fileExists(atPath: destination.path) else { throw occupied }
+        let payload = backup.kind == "site" ? "site.tar.gz" : "database.sql"
+        let contents = try await directory(backup.path)
+        guard contents.path == backup.path,
+              let description = contents.files.first(where: { $0.name == "manifest.json" }),
+              description.kind == .file, let size = description.size, size < 4096,
+              let archive = contents.files.first(where: { $0.name == payload }),
+              archive.kind == .file, archive.size == UInt64(backup.size) else { throw SFTPError.changedFile }
+        let manifest = try await openText(description, in: backup.path)
+        let bytes = Data(manifest.text.utf8)
+        guard let metadata = try? JSONDecoder().decode(Manifest.self, from: bytes),
+              metadata.source == backup.source, metadata.kind == backup.kind, metadata.file == payload,
+              metadata.digest == digest, metadata.siteVersion == (backup.hasMetadata ? 2 : nil) else {
+            throw HostingError(message: "Описание копии изменилось. Обновите список.")
+        }
+
+        let pending = folder.appending(path: ".sb-\(UUID().uuidString).part", directoryHint: .isDirectory)
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: pending) }
+        let file = pending.appending(path: payload)
+        try bytes.write(to: pending.appending(path: "manifest.json"), options: .withoutOverwriting)
+        try await download(backup.path + "/" + payload, to: file, replacing: false, progress: progress)
+        let input = try FileHandle(forReadingFrom: file)
+        var count = 0
+        var hash = SHA256()
+        do {
+            while let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty {
+                try Task.checkCancellation()
+                count += chunk.count
+                hash.update(data: chunk)
+            }
+            try input.close()
+        } catch {
+            try? input.close()
+            throw error
+        }
+        guard count == backup.size, hash.finalize().map({ String(format: "%02x", $0) }).joined() == digest else {
+            throw HostingError(message: "Размер или SHA-256 не совпадает. Копия не сохранена.")
+        }
+        try Task.checkCancellation()
+        guard Darwin.renamex_np(pending.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw occupied }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return destination
     }
 }

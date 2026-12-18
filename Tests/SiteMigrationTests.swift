@@ -136,6 +136,42 @@ struct SiteMigrationTests {
         precondition(inventory.choices(for: alias).isEmpty)
         let external = try decode(["readOnly": true, "sites": [owned], "certificates": certs])
         precondition(external.sslSites.isEmpty && external.choices(for: host).isEmpty)
+        var detached = owned
+        detached["tls"] = false
+        detached["certificate"] = ""
+        detached["renewalWarning"] = ""
+        detached["issueWarning"] = ""
+        var expiredLineage = cert(host, [host, alias], expires: now - 30)
+        expiredLineage["renewable"] = true
+        expiredLineage["linkedSites"] = [String]()
+        func capabilities(_ certificates: [Object], skipped: Int = 0, readOnly: Bool = false) throws -> HostingResponse {
+            try decode(["readOnly": readOnly, "sites": [detached], "certificates": certificates, "skipped": skipped,
+                        "certbot": true, "certbotSchedule": "certbot.timer"])
+        }
+        let unbound = try capabilities([])
+        let http = unbound.sslSites[0]
+        precondition(unbound.canIssue(for: http) && unbound.certbotSchedule == "certbot.timer")
+        let eligible = try capabilities([certs[0]])
+        precondition(!eligible.canIssue(for: http))
+        detached["issueWarning"] = "Есть выпуск"
+        let renewable = try capabilities([expiredLineage])
+        let withLineage = renewable.sslSites[0]
+        precondition(!renewable.canIssue(for: withLineage) && renewable.choices(for: host).isEmpty)
+        let target = renewable.renewalCertificate(for: withLineage)!
+        let renew = withLineage.tlsRequest(.renew, selected: target)
+        precondition(renew.previous.isEmpty && renew.www && renew.certificateID == target.id)
+        let protected = try capabilities([expiredLineage], readOnly: true)
+        precondition(!protected.canIssue(for: http) && protected.renewalCertificate(for: withLineage) == nil)
+        let incomplete = try capabilities([expiredLineage], skipped: 1)
+        precondition(incomplete.renewalCertificate(for: withLineage) == nil)
+        expiredLineage["linkedSites"] = [host, "other.example.test"]
+        let shared = try capabilities([expiredLineage])
+        precondition(shared.renewalCertificate(for: withLineage) == nil)
+        expiredLineage["linkedSites"] = [String]()
+        expiredLineage["domains"] = [host, alias, "other.example.test"]
+        let extras = try capabilities([expiredLineage])
+        precondition(extras.renewalCertificate(for: withLineage) == nil)
+        print("Passed TLS renewal eligibility, detached certificate, shared and external site protection.")
         let create = HostingRequest(action: .createSite, name: host)
         precondition(!create.www && !create.spa)
         let configured = site.editRequest

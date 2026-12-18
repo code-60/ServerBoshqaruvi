@@ -17,6 +17,9 @@ struct HostingView: View {
     @State private var result: String?
     @State private var folder: String?
     @State private var detail: Detail?
+    @State private var downloading: Task<Void, Never>?
+    @State private var downloadStatus = BackupDownloadStatus()
+    @State private var databaseInfo: DatabaseInfo?
     @State private var query = ""
     @State private var connections = false
     @State private var migration: HostingResponse.Site?
@@ -56,6 +59,16 @@ struct HostingView: View {
                 }
             }
             .disabled(blocked)
+            if downloading != nil {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(downloadStatus.title).font(.callout.monospacedDigit()).lineLimit(1)
+                        ProgressView(value: downloadStatus.fraction).tint(colors.marker)
+                    }
+                    Button("Отменить") { downloading?.cancel() }
+                        .buttonStyle(DashboardActionStyle(colors: colors))
+                }
+            }
             if let error { notice(error, icon: "exclamationmark.triangle", color: colors.error) }
             if let result {
                 HStack {
@@ -90,14 +103,17 @@ struct HostingView: View {
         .task {
             if page == .certificates && !sslTarget.isEmpty {
                 query = sslTarget
-                connections = true
             }
             await refresh()
+            if page == .certificates && !sslTarget.isEmpty {
+                connections = data?.sslSites.contains { $0.name == sslTarget } == true
+            }
         }
+        .onDisappear { downloading?.cancel() }
         .onChange(of: sslTarget) { _, target in
             guard page == .certificates else { return }
             query = target
-            connections = !target.isEmpty
+            connections = data?.sslSites.contains { $0.name == target } == true
         }
         .sheet(item: $migration, onDismiss: reloadExclusions) { site in
             SiteMigrationView(server: server, selected: site, connection: connection)
@@ -110,6 +126,7 @@ struct HostingView: View {
                 Task { await refresh(keepingResult: true) }
             }
         }
+        .sheet(item: $databaseInfo) { info in DatabaseInspector(info: info) }
         .sheet(item: $detail) { detail in
             VStack(alignment: .leading, spacing: 16) {
                 Text(detail.id).font(.title2.bold())
@@ -153,7 +170,9 @@ struct HostingView: View {
             defer { loading = false }
             do {
                 let answer = try await connection.manage(command)
-                if let text = answer.detail {
+                if command.action == .tables {
+                    databaseInfo = DatabaseInfo(id: command.name, response: answer)
+                } else if let text = answer.detail {
                     detail = Detail(id: command.title + " · " + command.name, text: text)
                 }
                 result = answer.message
@@ -206,16 +225,16 @@ struct HostingView: View {
                     VStack(alignment: .leading, spacing: 7) { siteDetails(site) }
                 }
                 .font(.callout).foregroundStyle(colors.secondary)
-                if response.readOnly == true && !site.managed {
+                if response.readOnly == true {
                     migrationActions(site)
                 } else if response.readOnly == false {
                     ActionRow {
                         if !site.path.isEmpty { fileButton(site.path) }
+                        Button("SSL", systemImage: "lock") { navigate(.certificates, site.name) }
                         if site.managed {
                             Button("Настройки", systemImage: "slider.horizontal.3") {
                                 form = site.editRequest
                             }.disabled(response.warning?.isEmpty == false)
-                            Button("SSL", systemImage: "lock") { navigate(.certificates, site.name) }
                         }
                         if site.path.hasPrefix("/var/www/") || site.path.hasPrefix("/srv/www/") {
                             Button("Бэкап", systemImage: "archivebox") {
@@ -235,8 +254,12 @@ struct HostingView: View {
                 .font(.callout).foregroundStyle(colors.secondary)
         }
         ActionRow {
-            Button("Подготовка переноса…", systemImage: "list.clipboard") { migration = site }
-                .accessibilityLabel("Подготовка переноса " + site.name)
+            if !site.path.isEmpty { fileButton(site.path) }
+            Button("SSL", systemImage: "lock") { navigate(.certificates, site.name) }
+            if !site.managed {
+                Button("Подготовка переноса…", systemImage: "list.clipboard") { migration = site }
+                    .accessibilityLabel("Подготовка переноса " + site.name)
+            }
             if excluded {
                 Button("Вернуть в очередь", systemImage: "arrow.uturn.backward") {
                     UserDefaults.standard.removeObject(forKey: server.migrationExclusionKey(site))
@@ -278,7 +301,7 @@ struct HostingView: View {
 
     private func databaseActions(_ db: HostingResponse.Database) -> some View {
         ActionRow {
-            Button("Таблицы", systemImage: "tablecells") { read(.init(action: .tables, name: db.name)) }
+            Button("Таблицы и доступ", systemImage: "tablecells") { read(.init(action: .tables, name: db.name)) }
             Button("Пользователь", systemImage: "person.badge.plus") {
                 form = HostingRequest(action: .grant, name: db.name)
             }
@@ -290,7 +313,12 @@ struct HostingView: View {
 
     @ViewBuilder private func certificates(_ response: HostingResponse) -> some View {
         let all = response.certificates ?? []
-        let items = all.filter { matches($0.name) || $0.domains.contains(where: matches) }
+        let items = all.filter {
+            if !sslTarget.isEmpty && query == sslTarget {
+                return $0.linkedSites.contains(sslTarget) || $0.covers(sslTarget)
+            }
+            return matches($0.name) || $0.domains.contains(where: matches) || $0.linkedSites.contains(where: matches)
+        }
         let sites = response.sslSites
         if !sites.isEmpty {
             Picker("Раздел SSL", selection: $connections) {
@@ -305,10 +333,15 @@ struct HostingView: View {
                    icon: "exclamationmark.triangle", color: colors.chartGold)
         }
         if connections && !sites.isEmpty {
-            let filtered = sites.filter { $0.names.contains(where: matches) || matches($0.certificate) }
+            let filtered = sites.filter {
+                if !sslTarget.isEmpty && query == sslTarget { return $0.name == sslTarget }
+                return $0.names.contains(where: matches) || matches($0.certificate)
+            }
             filterBar("Сайты приложения", count: filtered.count)
             if response.certbot != true {
                 notice("Для выпуска и продления нужен Certbot.", icon: "info.circle", color: colors.secondary)
+            } else if let schedule = response.certbotSchedule {
+                notice(schedule, icon: "clock", color: colors.secondary)
             }
             if filtered.isEmpty { empty("Нет совпадений", symbol: "globe") }
             ForEach(filtered) { site in
@@ -350,7 +383,7 @@ struct HostingView: View {
         }
         let available = certs.filter { $0.name != site.certificate }
         let linked = !site.certificate.isEmpty
-        let existing = response.certificates?.contains { $0.selectable == true && $0.name == site.name } == true
+        let inactive = response.certificates?.first { !linked && $0.selectable == true && $0.name == site.name }
         let label = linked ? site.certificate : (site.tls ? "Привязка не определена" : "Сертификат не подключён")
         card(site.name, symbol: linked ? "lock" : "lock.open", subtitle: label) {
             if !site.aliases.isEmpty {
@@ -366,15 +399,19 @@ struct HostingView: View {
                 }
             } else if linked {
                 notice("Не удалось подтвердить текущий сертификат.", icon: "exclamationmark.triangle", color: colors.chartGold)
+            } else if let inactive {
+                Text("Доступен отдельный выпуск · " + inactive.name)
+                certificateDates(inactive)
+            }
+            if let warning = site.renewalWarning, !warning.isEmpty {
+                notice(warning, icon: "clock.badge.exclamationmark", color: colors.chartGold)
             }
             if !linked && site.tls {
                 notice("Проверьте привязку в конфигурации Nginx.", icon: "info.circle", color: colors.secondary)
             } else {
-                if !linked && available.isEmpty {
-                    notice(existing
-                        ? "В Certbot уже есть выпуск с этим именем. Проверьте его срок и охват имён сайта."
-                        : "Нет подходящего сертификата для всех имён сайта.",
-                           icon: "info.circle", color: colors.secondary)
+                if !linked && available.isEmpty && inactive == nil,
+                   let warning = site.issueWarning, !warning.isEmpty {
+                    notice(warning, icon: "info.circle", color: colors.secondary)
                 }
                 ActionRow {
                     if let first = available.first {
@@ -382,15 +419,14 @@ struct HostingView: View {
                             form = site.tlsRequest(.attach, selected: first)
                         }
                     }
-                    if !linked && !existing && available.isEmpty && response.certbot == true && (response.skipped ?? 0) == 0 {
+                    if response.canIssue(for: site) {
                         Button("Выпустить Let’s Encrypt…", systemImage: "plus") {
                             form = site.tlsRequest(.issue)
                         }
                     }
-                    if let active, active.renewable == true && site.certificate == site.name
-                        && active.missingNames(for: site).isEmpty {
+                    if let renewable = response.renewalCertificate(for: site) {
                         Button("Продление…", systemImage: "arrow.clockwise") {
-                            form = site.tlsRequest(.renew, selected: active)
+                            form = site.tlsRequest(.renew, selected: renewable)
                         }
                     }
                     if linked {
@@ -465,12 +501,52 @@ struct HostingView: View {
                         .font(.callout).foregroundStyle(colors.secondary)
                 }
                 ActionRow {
+                    Button("Скачать на Mac…", systemImage: "arrow.down.circle") {
+                        download(backup)
+                    }
                     fileButton(backup.path)
                     Button("Проверить") { read(.init(action: .verify, name: backup.name)) }
                     Button("Восстановить…") {
                         form = .init(action: .restore, name: backup.name, kind: backup.kind)
                     }
                 }
+            }
+        }
+    }
+
+    private func download(_ backup: HostingResponse.Backup) {
+        guard !blocked, downloading == nil else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Скачать копию на Mac"
+        panel.message = "В папке \(backup.name) будут данные и описание. Файлы не зашифрованы. Выберите защищённое место."
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Скачать"
+        guard panel.runModal() == .OK, let parent = panel.url else { return }
+        error = nil
+        result = nil
+        folder = nil
+        changing = true
+        let status = BackupDownloadStatus()
+        downloadStatus = status
+        downloading = Task {
+            let access = parent.startAccessingSecurityScopedResource()
+            defer {
+                if access { parent.stopAccessingSecurityScopedResource() }
+                changing = false
+                downloading = nil
+            }
+            do {
+                let sftp = try await connection.openSFTP()
+                defer { sftp.close() }
+                let url = try await sftp.downloadBackup(backup, into: parent) { done, total in
+                    await status.update(done: done, total: total)
+                }
+                result = "SHA-256 проверена. Копия сохранена в \(url.path)"
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
             }
         }
     }
@@ -579,5 +655,109 @@ private struct ActionRow: Layout {
         for (point, child) in zip(positions(subviews, width: bounds.width).0, subviews) {
             child.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
         }
+    }
+}
+
+private struct DatabaseInfo: Identifiable {
+    let id: String
+    let response: HostingResponse
+}
+
+private struct DatabaseInspector: View {
+    let info: DatabaseInfo
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @State private var access = false
+    @State private var search = ""
+
+    private var colors: DashboardColors { DashboardColors(scheme) }
+    private func matches(_ value: String) -> Bool {
+        search.isEmpty || value.localizedCaseInsensitiveContains(search)
+    }
+
+    var body: some View {
+        let tables = info.response.tables ?? []
+        let accounts = info.response.accounts ?? []
+        VStack(alignment: .leading, spacing: 14) {
+            Label(info.id, systemImage: "cylinder").font(.title2.weight(.semibold))
+                .textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+            Picker("Сведения о базе", selection: $access) {
+                Text("Таблицы и представления · \(tables.count)").tag(false)
+                Text("Прямой доступ · \(accounts.count)").tag(true)
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .onChange(of: access) { _, _ in search = "" }
+            TextField(access ? "Найти пользователя или право" : "Найти таблицу или представление", text: $search)
+                .textFieldStyle(.roundedBorder)
+            if access {
+                let rows = accounts.filter { matches($0.name) || $0.privileges.contains(where: matches) }
+                if rows.isEmpty {
+                    empty("Нет отдельных назначений")
+                } else {
+                    List(rows) { account in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(account.name, systemImage: "person").fontWeight(.medium)
+                            Text(account.privileges.joined(separator: ", ")).font(.callout.monospaced())
+                                .foregroundStyle(colors.secondary).fixedSize(horizontal: false, vertical: true)
+                            if account.grantable {
+                                Label("Может передавать отдельные права", systemImage: "person.2")
+                                    .font(.caption).foregroundStyle(colors.chartGold)
+                            }
+                        }
+                        .textSelection(.enabled).padding(.vertical, 6)
+                    }.listStyle(.inset)
+                }
+                caption("Назначения на уровне базы. Глобальные права, роли и отдельные таблицы не учтены.",
+                        limited: info.response.moreGrants == true)
+            } else {
+                let rows = tables.filter { matches($0.name) }
+                if rows.isEmpty {
+                    empty("База пуста")
+                } else {
+                    Table(rows) {
+                        TableColumn("Имя") { item in
+                            Text(item.name).lineLimit(1).help(item.name).textSelection(.enabled)
+                        }
+                        TableColumn("Тип") { item in
+                            Text(item.view ? "Представление" : "Таблица").foregroundStyle(colors.secondary)
+                        }.width(115)
+                        TableColumn("Размер") { item in
+                            Text(item.view ? "—" : ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                                .monospacedDigit()
+                        }.width(95)
+                    }
+                }
+                caption("Размеры приблизительные, включая индексы.", limited: info.response.moreTables == true)
+            }
+            HStack {
+                Spacer()
+                Button("Готово") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(DashboardActionStyle(colors: colors))
+            }
+        }
+        .padding(22).frame(minWidth: 510, idealWidth: 620, minHeight: 330, idealHeight: 460)
+        .background(colors.background)
+    }
+
+    private func empty(_ title: String) -> some View {
+        ContentUnavailableView(search.isEmpty ? title : "Нет совпадений",
+                               systemImage: access ? "person.2" : "tablecells")
+    }
+
+    private func caption(_ text: String, limited: Bool) -> some View {
+        Text((limited ? "Показана часть списка. " : "") + text)
+            .font(.caption).foregroundStyle(limited ? colors.chartGold : colors.secondary)
+    }
+}
+
+@MainActor @Observable private final class BackupDownloadStatus {
+    var title = "Проверяю описание копии…"
+    var fraction = 0.0
+
+    func update(done: UInt64, total: UInt64) {
+        let value = total == 0 ? 1 : Double(done) / Double(total)
+        guard done == total || done == 0 || value - fraction >= 0.002 else { return }
+        fraction = value
+        title = done == total ? "Сверяю размер и SHA-256…" : "Скачивание на Mac · " + value.formatted(.percent)
     }
 }

@@ -6,6 +6,16 @@ import SwiftUI
 @MainActor
 @Observable
 final class ServerFiles {
+    struct Operation: Identifiable {
+        enum Kind {
+            case createFile, createFolder, edit(RemoteText), remove(RemoteFile)
+        }
+
+        let id = UUID()
+        let folder: String
+        let kind: Kind
+    }
+
     struct Transfer: Identifiable {
         enum Direction { case upload, download }
 
@@ -29,6 +39,7 @@ final class ServerFiles {
     private(set) var errorMessage: String?
     var selection: Data?
     var replacement: Transfer?
+    var operation: Operation?
 
     var busy: Bool { task != nil }
     var selected: RemoteFile? { entries.first { $0.id == selection } }
@@ -44,9 +55,53 @@ final class ServerFiles {
         }
     }
 
-    func openSelected() {
-        guard let path, let selected, selected.kind == .directory else { return }
-        browse(SFTPClient.join(path, selected.name))
+    func open(_ file: RemoteFile) {
+        guard let path, !busy else { return }
+        selection = file.id
+        switch file.kind {
+        case .directory:
+            browse(SFTPClient.join(path, file.name))
+        case .file:
+            run { sftp in
+                let document = try await sftp.openText(file, in: path)
+                try Task.checkCancellation()
+                self.present(.edit(document))
+            }
+        case .other: break
+        }
+    }
+
+    func present(_ kind: Operation.Kind) {
+        guard let path, operation == nil, replacement == nil else { return }
+        message = nil
+        errorMessage = nil
+        operation = Operation(folder: path, kind: kind)
+    }
+
+    func apply(_ operation: Operation, name: String, text: String) {
+        guard operation.id == self.operation?.id, operation.folder == path else { return }
+        let folder = operation.folder
+        run { sftp in
+            switch operation.kind {
+            case .createFile:
+                try await sftp.writeText(text, in: folder, name: name)
+                self.message = "Создан файл \(name)"
+                self.selection = Data(name.utf8)
+            case .createFolder:
+                try await sftp.createFolder(in: folder, name: name)
+                self.message = "Создана папка \(name)"
+                self.selection = Data(name.utf8)
+            case .edit(let document):
+                try await sftp.writeText(text, in: folder, name: document.file.name, replacing: document)
+                self.message = "Сохранён файл \(document.file.name)"
+            case .remove(let file):
+                try await sftp.remove(file, in: folder)
+                self.message = file.kind == .directory ? "Удалена папка \(file.name)" : "Удалён файл \(file.name)"
+                self.selection = nil
+            }
+            self.operation = nil
+            try await self.load(folder, using: sftp)
+        }
     }
 
     func chooseUpload(_ url: URL) {
@@ -85,6 +140,7 @@ final class ServerFiles {
 
     func close() {
         replacement = nil
+        operation = nil
         task?.cancel()
         client?.close()
         client = nil
@@ -206,11 +262,14 @@ struct ServerFilesView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(item: $files.operation) { operation in
+            RemoteFileForm(files: files, operation: operation)
+        }
         .onAppear { if files.path == nil { files.browse(".") } }
         .onDisappear { files.replacement = nil }
     }
 
-    private var blocked: Bool { files.busy || files.replacement != nil }
+    private var blocked: Bool { files.busy || files.replacement != nil || files.operation != nil }
 
     private func confirmReplacement(_ transfer: ServerFiles.Transfer) -> some View {
         let upload = transfer.direction == .upload
@@ -243,22 +302,55 @@ struct ServerFilesView: View {
 
     @ViewBuilder private var actions: some View {
         if files.path != nil {
-            HStack(spacing: 8) {
-                Button("Открыть папку", systemImage: "folder", action: files.openSelected)
-                    .disabled(files.selected?.kind != .directory)
-                Button("Скачать…", systemImage: "arrow.down.to.line") {
-                    if let file = files.selected { chooseLocalItem(for: file) }
-                }
-                .disabled(files.selected?.kind != .file)
-                .help("Скачать выбранный файл на Mac")
-                Button("Загрузить…", systemImage: "arrow.up.to.line") { chooseLocalItem() }
-                    .buttonStyle(DashboardActionStyle(colors: colors, prominent: true))
-                    .help("Загрузить файл с Mac в текущую папку")
+            ViewThatFits(in: .horizontal) {
+                fileActions
+                fileActions.labelStyle(.iconOnly)
             }
-            .buttonStyle(DashboardActionStyle(colors: colors))
             .disabled(blocked)
-            .fixedSize()
         }
+    }
+
+    private var fileActions: some View {
+        let folder = files.selected?.kind == .directory
+        let regular = files.selected?.kind == .file
+        return HStack(spacing: 8) {
+            Menu {
+                Button("Новый файл…", systemImage: "doc.badge.plus") { files.present(.createFile) }
+                Button("Новая папка…", systemImage: "folder.badge.plus") { files.present(.createFolder) }
+            } label: {
+                Label("Создать", systemImage: "plus")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .frame(minHeight: 30)
+            }
+            .menuStyle(.borderlessButton)
+            .padding(.horizontal, 5)
+            .background(colors.raised, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(colors.border).allowsHitTesting(false))
+            .help("Создать файл или папку")
+            Button(folder ? "Открыть папку" : "Изменить", systemImage: folder ? "folder" : "square.and.pencil") {
+                if let file = files.selected { files.open(file) }
+            }
+            .disabled(!folder && !regular)
+            .help(folder ? "Открыть выбранную папку" : "Редактировать текст UTF-8 до 1 МиБ")
+            Button("Удалить…", systemImage: "trash") {
+                if let file = files.selected { files.present(.remove(file)) }
+            }
+            .labelStyle(.iconOnly)
+            .disabled(!folder && !regular)
+            .help("Удалить файл или пустую папку")
+            Divider().frame(height: 18).padding(.horizontal, 2)
+            Button("Скачать…", systemImage: "arrow.down.to.line") {
+                if let file = files.selected { chooseLocalItem(for: file) }
+            }
+            .disabled(!regular)
+            .help("Скачать выбранный файл на Mac")
+            Button("Загрузить…", systemImage: "arrow.up.to.line") { chooseLocalItem() }
+                .buttonStyle(DashboardActionStyle(colors: colors, prominent: true))
+                .help("Загрузить файл с Mac в текущую папку")
+        }
+        .buttonStyle(DashboardActionStyle(colors: colors))
+        .fixedSize()
     }
 
     private func locationBar(_ path: String) -> some View {
@@ -315,15 +407,20 @@ struct ServerFilesView: View {
         .contextMenu(forSelectionType: Data.self, menu: { ids in
             if let id = ids.first, ids.count == 1, let file = files.entries.first(where: { $0.id == id }) {
                 if file.kind == .directory {
-                    Button("Открыть папку") { openFolder(ids) }
+                    Button("Открыть папку", systemImage: "folder") { openItem(ids) }
                 } else if file.kind == .file {
-                    Button("Скачать…") { chooseLocalItem(for: file) }
+                    Button("Изменить…", systemImage: "square.and.pencil") { openItem(ids) }
+                    Button("Скачать…", systemImage: "arrow.down.to.line") { chooseLocalItem(for: file) }
+                }
+                if file.kind != .other {
+                    Divider()
+                    Button("Удалить…", systemImage: "trash", role: .destructive) { files.present(.remove(file)) }
                 }
             }
-        }, primaryAction: openFolder)
+        }, primaryAction: openItem)
         .onKeyPress(.return) {
-            guard files.selected?.kind == .directory, !blocked else { return .ignored }
-            files.openSelected()
+            guard let file = files.selected, file.kind != .other, !blocked else { return .ignored }
+            files.open(file)
             return .handled
         }
         .overlay {
@@ -336,10 +433,9 @@ struct ServerFilesView: View {
         .disabled(blocked)
     }
 
-    private func openFolder(_ ids: Set<Data>) {
-        guard ids.count == 1, !blocked else { return }
-        files.selection = ids.first
-        files.openSelected()
+    private func openItem(_ ids: Set<Data>) {
+        guard ids.count == 1, !blocked, let file = files.entries.first(where: { $0.id == ids.first }) else { return }
+        files.open(file)
     }
 
     private var statusBar: some View {
@@ -431,5 +527,226 @@ struct ServerFilesView: View {
 
     private func bytes(_ value: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .binary)
+    }
+}
+
+private struct RemoteFileForm: View {
+    let files: ServerFiles
+    let operation: ServerFiles.Operation
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var text: String
+    @State private var confirmDiscard = false
+    @FocusState private var nameFocused: Bool
+
+    init(files: ServerFiles, operation: ServerFiles.Operation) {
+        self.files = files
+        self.operation = operation
+        if case .edit(let document) = operation.kind {
+            _text = State(initialValue: document.text)
+        } else {
+            _text = State(initialValue: "")
+        }
+    }
+
+    private var colors: DashboardColors { DashboardColors(scheme) }
+
+    private var title: String {
+        switch operation.kind {
+        case .createFolder: "Новая папка"
+        case .createFile: "Новый файл"
+        case .edit: "Изменить файл"
+        case .remove(let file): file.kind == .directory ? "Удалить папку?" : "Удалить файл?"
+        }
+    }
+
+    private var symbol: String {
+        switch operation.kind {
+        case .createFolder: "folder.badge.plus"
+        case .createFile: "doc.badge.plus"
+        case .edit: "square.and.pencil"
+        case .remove: "trash"
+        }
+    }
+
+    private var target: String {
+        switch operation.kind {
+        case .edit(let document): SFTPClient.join(operation.folder, document.file.name)
+        case .remove(let file): SFTPClient.join(operation.folder, file.name)
+        case .createFolder, .createFile: operation.folder
+        }
+    }
+
+    private var creating: Bool {
+        switch operation.kind {
+        case .createFolder, .createFile: true
+        default: false
+        }
+    }
+
+    private var editingText: Bool {
+        switch operation.kind {
+        case .edit, .createFile: true
+        default: false
+        }
+    }
+
+    private var removing: Bool {
+        if case .remove = operation.kind { return true }
+        return false
+    }
+
+    private var modified: Bool {
+        if case .edit(let document) = operation.kind {
+            return !text.utf8.elementsEqual(document.text.utf8)
+        }
+        return !text.isEmpty
+    }
+
+    private var issue: String? {
+        if creating && !name.isEmpty {
+            if name.utf8.count > 255 { return "Для имени доступно до 255 байт UTF-8." }
+            if !SFTPClient.validNewName(name) { return SFTPError.invalidName.errorDescription }
+            let id = Data(name.utf8)
+            if files.entries.contains(where: { $0.id == id }) { return SFTPError.alreadyExists.errorDescription }
+        }
+        if text.utf8.count > SFTPClient.textLimit { return SFTPError.textTooLarge.errorDescription }
+        if text.utf8.contains(0) { return SFTPError.invalidText.errorDescription }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.title2).foregroundStyle(removing ? colors.error : colors.marker)
+                    .frame(width: 40, height: 40)
+                    .background(removing ? colors.error.opacity(0.13) : colors.selection,
+                                in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.title2.weight(.semibold))
+                    Text("SFTP · root").font(.callout.monospaced()).foregroundStyle(colors.secondary)
+                }
+            }
+            Text(verbatim: target)
+                .font(.callout.monospaced())
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 9).padding(.horizontal, 11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(colors.raised, in: RoundedRectangle(cornerRadius: 7))
+            if creating {
+                TextField(editingText ? "Имя файла" : "Имя папки", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($nameFocused)
+                    .disabled(files.busy)
+            }
+            if editingText {
+                VStack(spacing: 7) {
+                    PlainTextEditor(text: $text, editable: !files.busy)
+                        .accessibilityLabel("Содержимое файла")
+                        .frame(minHeight: 140, idealHeight: 226, maxHeight: 460)
+                        .background(colors.panel)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(colors.border).allowsHitTesting(false))
+                    HStack {
+                        Text("UTF-8")
+                        Spacer()
+                        Text("\(text.utf8.count.formatted()) / \(SFTPClient.textLimit.formatted()) байт")
+                            .monospacedDigit()
+                    }
+                    .font(.caption).foregroundStyle(colors.secondary)
+                }
+            }
+            if case .remove(let file) = operation.kind {
+                Text(file.kind == .directory
+                     ? "Сервер удалит только пустую папку. Вложенные файлы останутся на месте."
+                     : "Файл будет удалён с сервера без перемещения в корзину. Это действие нельзя отменить.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let warning = issue ?? files.errorMessage {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(colors.error)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                if files.busy { ProgressView("Выполняется…").controlSize(.small) }
+                Spacer()
+                Button("Отмена") {
+                    if modified { confirmDiscard = true } else { dismiss() }
+                }
+                .keyboardShortcut(.cancelAction)
+                if removing {
+                    Button("Удалить", role: .destructive, action: submit)
+                } else if editingText {
+                    Button(creating ? "Создать" : "Сохранить", action: submit)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut("s", modifiers: .command)
+                        .disabled(issue != nil || (creating ? name.isEmpty : !modified))
+                } else {
+                    Button("Создать", action: submit)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(name.isEmpty || issue != nil)
+                }
+            }
+            .disabled(files.busy)
+        }
+        .frame(width: editingText ? 570 : 422)
+        .padding(22)
+        .interactiveDismissDisabled(files.busy || modified)
+        .onAppear { nameFocused = creating }
+        .confirmationDialog("Закрыть без сохранения?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("Не сохранять", role: .destructive) { dismiss() }
+            Button("Продолжить редактирование", role: .cancel) {}
+        }
+    }
+
+    private func submit() {
+        files.apply(operation, name: name, text: text)
+    }
+}
+
+// Keep punctuation and whitespace literal for source and configuration files.
+private struct PlainTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    let editable: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        guard let editor = scroll.documentView as? NSTextView else { return scroll }
+        scroll.drawsBackground = false
+        editor.drawsBackground = false
+        editor.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        editor.textContainerInset = NSSize(width: 8, height: 10)
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.isAutomaticDataDetectionEnabled = false
+        editor.isAutomaticLinkDetectionEnabled = false
+        editor.string = text
+        editor.delegate = context.coordinator
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        (scroll.documentView as? NSTextView)?.isEditable = editable
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        let text: Binding<String>
+
+        init(text: Binding<String>) { self.text = text }
+
+        func textDidChange(_ notification: Notification) {
+            if let editor = notification.object as? NSTextView { text.wrappedValue = editor.string }
+        }
     }
 }

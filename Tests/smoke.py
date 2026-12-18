@@ -43,6 +43,7 @@ def build(work, release, checkouts):
 
 SETUP = r"""
 mkdir -p /run/sshd /root/smoke
+ln -s /root/smoke/пример.bin /root/smoke-link
 ssh-keygen -q -t ed25519 -N '' -f /run/smoke_key
 cat >/run/sshd_smoke.conf <<'EOF'
 HostKey /run/smoke_key
@@ -61,6 +62,7 @@ mysql --protocol=socket <<'SQL'
 CREATE DATABASE smoke_seed;
 CREATE TABLE smoke_seed.orders (amount INT);
 INSERT INTO smoke_seed.orders VALUES (7), (42);
+CREATE VIEW smoke_seed.summary AS SELECT SUM(amount) AS total FROM smoke_seed.orders;
 SQL
 service php8.3-fpm start
 service nginx start

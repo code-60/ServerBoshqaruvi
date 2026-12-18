@@ -121,7 +121,12 @@ struct HostingForm: View {
             return false
         case .createDatabase: return !request.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .grant: return !request.user.isEmpty && request.password.count >= 12
-        case .issue: return tlsSite != nil && request.terms && request.email.contains("@")
+        case .issue:
+            guard let tlsSite, data?.canIssue(for: tlsSite) == true else { return false }
+            return request.terms && request.email.contains("@")
+        case .renew:
+            guard let tlsSite else { return false }
+            return data?.renewalCertificate(for: tlsSite)?.id == request.certificateID
         case .restore: return request.kind == "site" || !request.target.isEmpty
         case .attach: return matchingCertificates.contains { $0.id == request.certificateID }
         case .backup: return !choosingSource || (!loadingSources && sources.contains { $0.id == sourceID })
@@ -175,7 +180,11 @@ struct HostingForm: View {
         case .detach:
             Text("Сайт перейдёт на HTTP. Сертификат и ключ сохранятся на сервере.")
         case .renew:
-            Text("Certbot проверит, требуется ли продление, и при необходимости запросит сертификат. Nginx перечитает файлы.")
+            Text("Certbot проверит срок и при необходимости запросит новый сертификат для имён сайта.")
+            Text(request.previous.isEmpty
+                ? "HTTPS останется отключённым. После продления сертификат можно подключить отдельно."
+                : "Nginx перечитает файлы сайта. Результат покажет, изменился ли сертификат.")
+            Text("SHA-256 · " + request.certificateID).font(.caption.monospaced()).textSelection(.enabled)
         case .backup:
             if choosingSource {
                 Picker("Состав", selection: $request.kind) {

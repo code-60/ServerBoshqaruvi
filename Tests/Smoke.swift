@@ -67,6 +67,72 @@ enum Smoke {
         try check(try await sftp.directory("/root/smoke").files.count == 1, "temporary files")
         print("PASS overview and SFTP upload/download, replacement at same URL")
 
+        let home = "/root/smoke"
+        let folderName = "тест файлов"
+        let folder = SFTPClient.join(home, folderName)
+        let filename = "текст.txt"
+        func entry(_ name: String, in path: String) async throws -> RemoteFile {
+            guard let item = try await sftp.directory(path).files.first(where: { $0.name == name }) else {
+                throw Failure(phase: "SFTP missing fixture")
+            }
+            return item
+        }
+        let binary = try await entry("пример.bin", in: home)
+        do {
+            _ = try await sftp.openText(binary, in: home)
+            throw Failure(phase: "accepted binary text")
+        } catch SFTPError.invalidText {}
+        let link = try await entry("smoke-link", in: "/root")
+        try check(link.kind == .other, "link kind")
+        do {
+            _ = try await sftp.openText(link, in: "/root")
+            throw Failure(phase: "opened a link")
+        } catch SFTPError.unsupportedFile {}
+        do {
+            try await sftp.createFolder(in: home, name: "../escape")
+            throw Failure(phase: "accepted a path as a name")
+        } catch SFTPError.invalidName {}
+        try await sftp.createFolder(in: home, name: folderName)
+        try await sftp.writeText("строка 1\n", in: folder, name: filename)
+        do {
+            try await sftp.writeText("", in: folder, name: filename)
+            throw Failure(phase: "silently replaced a file")
+        } catch SFTPError.alreadyExists {}
+        let original = try await sftp.openText(entry(filename, in: folder), in: folder)
+        try check(original.text == "строка 1\n", "text read")
+        try await sftp.writeText("строка 2\n", in: folder, name: filename, replacing: original)
+        let updated = try await sftp.openText(entry(filename, in: folder), in: folder)
+        let before = original.file.attributes
+        let after = updated.file.attributes
+        try check(updated.text == "строка 2\n" && before.owner != nil && before.owner == after.owner &&
+                  before.group != nil && before.group == after.group && before.mode != nil && before.mode == after.mode,
+                  "UTF-8 replacement and permissions")
+        // Model two same-size edits within the same SFTP v3 timestamp even on a slow test host.
+        let stale = RemoteText(folder: folder, file: updated.file, text: original.text)
+        do {
+            try await sftp.writeText("conflict", in: folder, name: filename, replacing: stale)
+            throw Failure(phase: "overwrote newer content")
+        } catch SFTPError.changedFile {}
+        let preserved = try await sftp.openText(entry(filename, in: folder), in: folder)
+        try check(preserved.text == updated.text, "discarded newer content")
+        do {
+            try await sftp.remove(entry(folderName, in: home), in: home)
+            throw Failure(phase: "deleted nonempty directory")
+        } catch SFTPError.folderNotEmpty {}
+        let full = String(repeating: "я", count: SFTPClient.textLimit / 2)
+        do {
+            try await sftp.writeText(full + "x", in: folder, name: filename, replacing: preserved)
+            throw Failure(phase: "accepted oversized text")
+        } catch SFTPError.textTooLarge {}
+        try await sftp.writeText(full, in: folder, name: filename, replacing: preserved)
+        let limit = try await sftp.openText(entry(filename, in: folder), in: folder)
+        try check(limit.text == full, "UTF-8 byte limit")
+        try await sftp.remove(limit.file, in: folder)
+        try check(try await sftp.directory(folder).files.isEmpty, "text temporary files")
+        try await sftp.remove(entry(folderName, in: home), in: home)
+        try check(try await sftp.directory(home).files.map(\.name) == [binary.name], "folder removal")
+        print("PASS SFTP folder, UTF-8 editor, permissions, conflicts, links, size limits and removal")
+
         let host = "smoke.example.test"
         _ = try await session.manage(.init(action: .createSite, name: host, mode: "8.3"))
         let sites = try await session.manage(.init(action: .sites))
@@ -90,7 +156,11 @@ enum Smoke {
         _ = try await session.manage(.init(action: .grant, name: database, user: "smoke_user",
                                             password: UUID().uuidString + "a1!"))
         let details = try await session.manage(.init(action: .tables, name: database))
-        try check(details.detail?.contains("smoke_user") == true, "database grant")
+        try check(details.accounts?.contains { $0.name.contains("smoke_user") && $0.privileges.contains("SELECT") } == true,
+                  "database grant")
+        let tables = try await session.manage(.init(action: .tables, name: "smoke_seed"))
+        try check(tables.tables?.contains { $0.name == "orders" && !$0.view } == true
+                  && tables.tables?.contains { $0.name == "summary" && $0.view } == true, "tables and views")
         for (kind, source) in [("database", "smoke_seed"), ("site", host)] {
             _ = try await session.manage(.init(action: .backup, name: source, kind: kind))
             let response = try await session.manage(.init(action: .backups))
@@ -98,9 +168,59 @@ enum Smoke {
                   copy.size > 0 else { throw Failure(phase: kind + " backup") }
             _ = try await session.manage(.init(action: .verify, name: copy.name))
             _ = try await session.manage(.init(action: .restore, name: copy.name, target: "smoke_copy"))
+            try await checkDownload(copy, sftp, dir)
+
         }
         let again = try await session.loadOverview()
         try check(again.os == overview.os && session.isActive && sftp.isActive, "shared session")
         print("PASS MySQL, both backups, SHA-256 and restores; all sections shared one SSH session")
+    }
+
+    static func checkDownload(_ copy: HostingResponse.Backup, _ sftp: SFTPClient, _ work: URL) async throws {
+        let dest = work.appending(path: "Export-" + copy.kind)
+        let fm = FileManager.default
+        try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+        let task = Task {
+            try await sftp.downloadBackup(copy, into: dest) { _, _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do {
+            _ = try await task.value
+            throw Failure(phase: "cancelled export published")
+        } catch is CancellationError {}
+        try check(try fm.contentsOfDirectory(atPath: dest.path).isEmpty, "cancelled export cleanup")
+
+        let local = try await sftp.downloadBackup(copy, into: dest) { _, _ in }
+        let file = copy.kind == "site" ? "site.tar.gz" : "database.sql"
+        let payload = local.appending(path: file)
+        let contents = try Data(contentsOf: payload)
+        try check(contents.count == copy.size, "payload size")
+        try check(Set(try fm.contentsOfDirectory(atPath: local.path)) == ["manifest.json", file], "backup pair")
+        do {
+            _ = try await sftp.downloadBackup(copy, into: dest) { _, _ in }
+            throw Failure(phase: "duplicate export")
+        } catch let error as HostingError {
+            try check(error.message.contains("уже есть"), "export collision")
+        }
+
+        var corrupt = contents
+        corrupt[0] ^= 1
+        let damaged = work.appending(path: "damaged")
+        try corrupt.write(to: damaged)
+        let remote = copy.path + "/" + file
+        let alternate = dest.appending(path: "broken")
+        try fm.createDirectory(at: alternate, withIntermediateDirectories: false)
+        try await sftp.upload(damaged, to: remote, replacing: true) { _, _ in }
+        do {
+            _ = try await sftp.downloadBackup(copy, into: alternate) { _, _ in }
+            throw Failure(phase: "bad checksum accepted")
+        } catch let error as HostingError {
+            try check(error.message.contains("SHA-256"), "damaged export")
+        }
+        try check(try fm.contentsOfDirectory(atPath: alternate.path).isEmpty, "damaged export cleanup")
+        try await sftp.upload(payload, to: remote, replacing: true) { _, _ in }
+        try check(try Data(contentsOf: payload) == contents, "preserved export")
+        print("PASS \(copy.kind) export pair, cancellation, collision and checksum rejection")
     }
 }

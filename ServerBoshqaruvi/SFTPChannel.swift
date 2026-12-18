@@ -13,6 +13,10 @@ enum SFTPError: LocalizedError {
     case alreadyExists
     case changedFile
     case replacementUnavailable
+    case invalidName
+    case invalidText
+    case textTooLarge
+    case folderNotEmpty
 
     var errorDescription: String? {
         switch self {
@@ -26,9 +30,13 @@ enum SFTPError: LocalizedError {
         case .status(8): "SFTP-сервер не поддерживает эту операцию."
         case .status(let code): "SFTP-сервер отклонил операцию. Код ошибки \(code)."
         case .unsupportedFile: "Для передачи выберите обычный файл."
-        case .alreadyExists: "Файл с таким именем уже существует."
-        case .changedFile: "Файл изменился во время операции. Обновите список и повторите действие."
+        case .alreadyExists: "Это имя уже занято. Выберите другое."
+        case .changedFile: "Данные на сервере изменились. Скопируйте нужные правки и обновите список."
         case .replacementUnavailable: "Сервер не поддерживает безопасную замену этого файла."
+        case .invalidName: "Введите имя без косой черты и управляющих символов. Точки «.» и «..» недопустимы."
+        case .invalidText: "Редактор открывает только текст UTF-8 без нулевых байтов."
+        case .textTooLarge: "Для редактора выберите текстовый файл размером до 1 МиБ."
+        case .folderNotEmpty: "Не удалось удалить папку. Убедитесь, что она пуста и доступна для удаления."
         }
     }
 }
@@ -36,7 +44,7 @@ enum SFTPError: LocalizedError {
 // SFTP v3 message types used by this client.
 enum SFTPMessage: UInt8, Sendable {
     case initialize = 1, version, open, close, read, write, lstat
-    case setHandleAttributes = 10, openDirectory, readDirectory, remove
+    case setHandleAttributes = 10, openDirectory, readDirectory, remove, makeDirectory, removeDirectory
     case realPath = 16, rename = 18
     case status = 101, handle, data, name, attributes
     case extended = 200
