@@ -666,8 +666,39 @@ def _cms(values):
     return f"Установлена {cms} · {name}{login} · база {db}."
 
 
+def _cms_actions(engines, hosts, modes):
+    if engines != ["nginx"] or not shutil.which("mysql"):
+        return []
+    eligible = [site["name"] for site in hosts if _eligible(site, hosts, modes)]
+    if eligible:
+        return [_action("cms", "Установить CMS",
+                        "Установщик создаст отдельную базу и локального пользователя MySQL. "
+                        "Загрузит официальный архив по HTTPS, проверит SHA-256 и заменит только стартовую страницу. "
+                        "Для входа в админку подключите SSL.",
+                        _field("name", "Сайт Nginx", eligible), _field("cms", "Система", list(RELEASES)),
+                        _field("admin", "Логин администратора"), _field("email", "Электронная почта"),
+                        _field("password", "Пароль · 14–64 символа ASCII без пробелов", kind="secret"))]
+    return []
+
+
+def _stack_supported():
+    return _supported() and all(shutil.which(c) for c in ("apt-get", "dpkg-query", "apt-cache"))
+
+
+def cms_inventory():
+    # Cards need installed packages and site eligibility, never the APT catalogue or Docker.
+    if not _stack_supported():
+        return dict(items=[], actions=[])
+    installed = _installed()
+    engines = [engine for engine in ENGINES if engine in installed]
+    skipped = []
+    hosts = hosting.virtual_hosts(skipped=skipped)
+    actions = [] if skipped else _cms_actions(engines, hosts, hosting.php_modes())
+    return dict(items=[], actions=actions)
+
+
 def inventory():
-    if not _supported() or not all(shutil.which(c) for c in ("apt-get", "dpkg-query", "apt-cache")):
+    if not _stack_supported():
         return dict(items=[], actions=[], warning="Управление веб-стеком рассчитано на Ubuntu 24.04 LTS с APT.")
     installed, candidates = _packages()
     plans = _plans(installed, candidates)
@@ -696,26 +727,18 @@ def inventory():
                                _field("engine", "Пакет веб-сервера", engines), _field("name", "Домен без www"),
                                _field("www", "Добавить адрес www", ["Нет", "Да"])))
     hosts = hosting.virtual_hosts()
-    eligible = []
     if engines == ["nginx"]:
         for site in hosts:
             if site.get("cms"):
                 items.append(_item(site["name"], site["cms"] + " · PHP " + site["mode"]))
-            elif _eligible(site, hosts, modes):
-                eligible.append(site["name"])
     elif engines == ["openlitespeed"]:
         for path in sorted((LSWS / "conf/vhosts").glob("sb-*/vhconf.conf")):
             domain = path.parent.name[3:]
             if hosting.DOMAIN.fullmatch(domain):
                 items.append(_item(domain, f"OpenLiteSpeed · {hosting.document_root(domain)}"))
-    if eligible and shutil.which("mysql"):
-        actions.append(_action("cms", "Установить CMS",
-                               "Установщик создаст отдельную базу и локального пользователя MySQL. "
-                               "Загрузит официальный архив по HTTPS, проверит SHA-256 и заменит только стартовую страницу. "
-                               "Для входа в админку подключите SSL.",
-                               _field("name", "Сайт Nginx", eligible), _field("cms", "Система", list(RELEASES)),
-                               _field("admin", "Логин администратора"), _field("email", "Электронная почта"),
-                               _field("password", "Пароль · 14–64 символа ASCII без пробелов", kind="secret")))
+    installers = _cms_actions(engines, hosts, modes)
+    if installers:
+        actions.extend(installers)
     else:
         items.append(_item("WordPress 7.2 · Drupal 11.5.1 · Joomla 6.2.2",
                            "Для установки нужны пустой активный сайт Nginx приложения, локальный MySQL, "

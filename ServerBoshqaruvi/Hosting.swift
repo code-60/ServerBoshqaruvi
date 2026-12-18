@@ -84,12 +84,14 @@ struct HostingResponse: Decodable, Sendable {
         let active, managed, tls: Bool
         let aliases: [String]
         let spa: Bool?
+        let cms: String?
         let expires: TimeInterval?
         let issueWarning, renewalWarning: String?
         var id: String { [engine, name, path, String(managed)].joined(separator: "\n") }
         var names: [String] { [name] + aliases }
         var hasWWW: Bool { aliases.contains("www." + name) }
         var usesSPA: Bool { managed && mode.isEmpty && spa == true }
+        var canCheckCMS: Bool { managed && active && !mode.isEmpty && (cms ?? "").isEmpty }
         var editRequest: HostingRequest {
             HostingRequest(action: .editSite, name: name, mode: mode, active: active, www: hasWWW, spa: usesSPA)
         }
@@ -198,6 +200,11 @@ struct HostingResponse: Decodable, Sendable {
     var sslSites: [Site] {
         guard readOnly == false else { return [] }
         return (sites ?? []).filter(\.managed)
+    }
+
+    var needsCMSLookup: Bool {
+        readOnly == false && skipped == 0 && warning?.isEmpty != false
+            && sites?.contains(where: \.canCheckCMS) == true
     }
 
     func renewalCertificate(for site: Site) -> Certificate? {
@@ -400,4 +407,18 @@ struct OperationsResponse: Decodable, Sendable {
     let items: [Item]?
     let actions: [Action]?
     let message, warning, error: String?
+
+    func cmsInstallation(for site: HostingResponse.Site) -> Action? {
+        guard site.canCheckCMS, warning?.isEmpty != false, error == nil,
+              let action = actions?.first(where: { $0.id == "cms" }),
+              let target = action.fields.firstIndex(where: { $0.key == "name" }),
+              action.fields[target].kind == "choice",
+              action.fields[target].options?.contains(site.name) == true else { return nil }
+
+        // The general installer defaults to the first eligible site. A card has exactly one target.
+        var fields = action.fields
+        fields[target] = Field(key: "name", title: fields[target].title, kind: "fixed",
+                               value: site.name, options: nil, optional: false)
+        return Action(id: action.id, title: action.title, hint: action.hint, fields: fields)
+    }
 }

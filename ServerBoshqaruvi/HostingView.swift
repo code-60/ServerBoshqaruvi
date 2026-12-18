@@ -12,6 +12,9 @@ struct HostingView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var data: HostingResponse?
     @State private var form: HostingRequest?
+    @State private var cmsLookup: UUID?
+    @State private var stack: OperationsResponse?
+    @State private var cmsForm: OperationsResponse.Action?
     @State private var loading = false
     @State private var error: String?
     @State private var result: String?
@@ -40,6 +43,9 @@ struct HostingView: View {
             HStack {
                 Text(title).font(.system(size: 29, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
+                if cmsLookup != nil {
+                    ProgressView("Проверяю CMS…").controlSize(.small)
+                }
                 if blocked { ProgressView().controlSize(.small) }
                 Button("Обновить", systemImage: "arrow.clockwise") {
                     Task { await refresh() }
@@ -109,6 +115,19 @@ struct HostingView: View {
                 connections = data?.sslSites.contains { $0.name == sslTarget } == true
             }
         }
+        .task(id: cmsLookup) {
+            // Keep the site list usable while checking all eligible domains in one SSH request.
+            guard let lookup = cmsLookup else { return }
+            defer { if cmsLookup == lookup { cmsLookup = nil } }
+            do {
+                let response = try await connection.operations("stack", values: ["view": "cms"])
+                guard !Task.isCancelled, cmsLookup == lookup else { return }
+                stack = response
+            } catch {
+                guard !Task.isCancelled, cmsLookup == lookup else { return }
+                self.error = "Не удалось проверить доступность CMS. " + error.localizedDescription
+            }
+        }
         .onDisappear { downloading?.cancel() }
         .onChange(of: sslTarget) { _, target in
             guard page == .certificates else { return }
@@ -124,6 +143,17 @@ struct HostingView: View {
                 result = response.message
                 folder = response.folder
                 Task { await refresh(keepingResult: true) }
+            }
+        }
+        .sheet(item: $cmsForm) { action in
+            OperationForm(server: server, connection: connection, module: "stack", action: action,
+                          busy: $changing) { message, failure in
+                cmsForm = nil
+                result = message
+                await refresh(keepingResult: true)
+                if let failure {
+                    error = [failure, error].compactMap { $0 }.joined(separator: "\n")
+                }
             }
         }
         .sheet(item: $databaseInfo) { info in DatabaseInspector(info: info) }
@@ -148,6 +178,8 @@ struct HostingView: View {
         guard !loading else { return }
         loading = true
         defer { loading = false }
+        cmsLookup = nil
+        stack = nil
         error = nil
         if !keepingResult {
             result = nil
@@ -155,7 +187,10 @@ struct HostingView: View {
         }
         do {
             data = try await connection.manage(HostingRequest(action: page))
-            if page == .sites { reloadExclusions() }
+            if page == .sites {
+                reloadExclusions()
+                if data?.needsCMSLookup == true { cmsLookup = UUID() }
+            }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -235,6 +270,13 @@ struct HostingView: View {
                             Button("Настройки", systemImage: "slider.horizontal.3") {
                                 form = site.editRequest
                             }.disabled(response.warning?.isEmpty == false)
+                        }
+                        if let installer = stack?.cmsInstallation(for: site) {
+                            Button(installer.title, systemImage: "square.and.arrow.down") {
+                                cmsForm = installer
+                            }
+                            .help("Установить CMS на " + site.name)
+                            .accessibilityLabel("Установить CMS на " + site.name)
                         }
                         if site.path.hasPrefix("/var/www/") || site.path.hasPrefix("/srv/www/") {
                             Button("Бэкап", systemImage: "archivebox") {

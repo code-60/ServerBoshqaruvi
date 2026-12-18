@@ -89,21 +89,12 @@ struct OperationsView: View {
         }
         .task { await refresh() }
         .sheet(item: $sheet) { action in
-            OperationForm(server: server, action: action) { values in
-                changing = true
-                message = nil
-                error = nil
-                do {
-                    let result = try await connection.operations(module, action: action.id, values: values)
-                    message = result.message
-                } catch let failure as HostingError {
-                    error = failure.localizedDescription
-                } catch {
-                    self.error = "Сервер не подтвердил результат. Проверьте состояние перед повторной попыткой."
-                }
+            OperationForm(server: server, connection: connection, module: module, action: action,
+                          busy: $changing) { result, failure in
+                message = result
+                error = failure
                 sheet = nil
                 await refresh(preserveResult: true)
-                changing = false
             }
         }
     }
@@ -135,15 +126,17 @@ struct OperationsView: View {
     }
 }
 
-private struct OperationForm: View {
+struct OperationForm: View {
     let server: Server
+    let connection: SSHConnection
+    let module: String
     let action: OperationsResponse.Action
-    let submit: ([String: String]) async -> Void
+    @Binding var busy: Bool
+    let finished: (_ message: String?, _ error: String?) async -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var values: [String: String] = [:]
     @State private var confirming = false
-    @State private var busy = false
     private var colors: DashboardColors { DashboardColors(scheme) }
 
     private var parameters: [String: String] {
@@ -153,6 +146,18 @@ private struct OperationForm: View {
     private var complete: Bool {
         action.fields.allSatisfy { field in
             field.optional == true || !(values[field.key] ?? field.initial).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private func submit(_ payload: [String: String]) async {
+        defer { busy = false }
+        do {
+            let result = try await connection.operations(module, action: action.id, values: payload)
+            await finished(result.message, nil)
+        } catch let failure as HostingError {
+            await finished(nil, failure.localizedDescription)
+        } catch {
+            await finished(nil, "Сервер не подтвердил результат. Проверьте состояние перед повторной попыткой.")
         }
     }
 
@@ -168,7 +173,7 @@ private struct OperationForm: View {
                     ForEach(action.fields, id: \.key) { field in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(field.title + (field.optional == true ? " · необязательно" : "")).fontWeight(.medium)
-                            if confirming {
+                            if confirming || field.kind == "fixed" {
                                 let value = values[field.key] ?? field.initial
                                 Text(verbatim: value.isEmpty ? "—" : field.kind == "secret" ? "••••••••" : value)
                                     .font(.body.monospaced()).textSelection(.enabled)

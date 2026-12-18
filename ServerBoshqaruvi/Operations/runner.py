@@ -21,7 +21,8 @@ def guarded(hosting):
 
 
 def dispatch(hosting, module, operation, values):
-    available = module.inventory()
+    cms_only = operation == "cms" or (not operation and values == {"view": "cms"})
+    available = module.cms_inventory() if cms_only and hasattr(module, "cms_inventory") else module.inventory()
     if guarded(hosting):
         if operation:
             raise ValueError("Обнаружена внешняя панель. Операция недоступна.")
@@ -66,7 +67,7 @@ def main():
     action = data["action"]
     try:
         if not action:
-            return dispatch(hosting, module, "", {})
+            return dispatch(hosting, module, "", data.get("values", {}))
         with open("/run/serverboshqaruvi.lock", "a") as lock:
             try:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

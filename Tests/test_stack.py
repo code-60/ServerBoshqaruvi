@@ -286,12 +286,31 @@ class StackTests(unittest.TestCase):
             inv = runner.dispatch(hosting, stack, "", {})
             fields = next(a["fields"] for a in inv["actions"] if a["id"] == "cms")
             self.assertEqual(next(f["kind"] for f in fields if f["key"] == "password"), "secret")
+        with patch.object(stack, "_installed", return_value={"nginx": "1.24"}):
+            card = runner.dispatch(hosting, stack, "", {"view": "cms"})
+            self.assertEqual(card["actions"], [a for a in inv["actions"] if a["id"] == "cms"])
             self.assertRaises(ValueError, runner.dispatch, hosting, stack, "cms", dict(self.params, url="arbitrary"))
             result = runner.dispatch(hosting, stack, "cms", self.params)
         self.assertNotIn(self.params["password"], result["message"])
         self.assertEqual(hosting.managed_site(self.name)["cms"], "Joomla")
         self.assertEqual((self.folder / "index.php").read_text(), "ok")
         self.sql.assert_not_called()
+
+    def test_site_card_avoids_package_catalogue_and_rechecks_domain_at_submission(self):
+        self.fixtures()
+        with patch.object(stack, "_installed", return_value={"nginx": "1.24"}), \
+                patch.object(stack, "_packages", side_effect=AssertionError("unexpected APT lookup")):
+            card = runner.dispatch(hosting, stack, "", {"view": "cms"})
+            self.assertEqual([a["id"] for a in card["actions"]], ["cms"])
+            self.assertEqual(card["actions"][0]["fields"][0]["options"], [self.name])
+            stack._containers.assert_not_called()
+            with patch.object(hosting, "sites_read_only", return_value=True):
+                self.assertFalse(runner.dispatch(hosting, stack, "", {"view": "cms"})["actions"])
+                self.assertRaises(ValueError, runner.dispatch, hosting, stack, "cms", self.params)
+            (self.folder / "index.html").write_text("new content")
+            self.assertFalse(runner.dispatch(hosting, stack, "", {"view": "cms"})["actions"])
+            self.assertRaises(ValueError, runner.dispatch, hosting, stack, "cms", self.params)
+        self.create_db.assert_not_called()
 
 
 if __name__ == "__main__":
